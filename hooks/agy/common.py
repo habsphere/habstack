@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UTILS_DIR = REPO_ROOT / "utils"
@@ -113,11 +115,16 @@ def load_state(artifact_dir: str | None, conversation_id: str) -> tuple[Path, di
 
 
 def save_state(sp: Path, state: dict) -> None:
+    tmp = sp.parent / f".{sp.name}.{os.getpid()}.{time.time_ns()}.tmp"
     try:
         sp.parent.mkdir(parents=True, exist_ok=True)
-        sp.write_text(json.dumps(state, separators=(",", ":")), encoding="utf-8")
+        tmp.write_text(json.dumps(state, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, sp)
     except OSError:
-        pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def run_handoff_extract(transcript_path: Path | None, cwd: str | None) -> bool:

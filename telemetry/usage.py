@@ -295,12 +295,40 @@ def format_pct_delta(delta_pct: float) -> str:
     return f"-{delta_pct:.2f}%"
 
 
+def is_quota_pending(
+    prompt_info: dict,
+    delta_5h: dict | None,
+    delta_wk: dict | None,
+) -> bool:
+    """Return True when a non-empty prompt still shows 0.00% delta on 5h (and weekly if present)."""
+    if int(prompt_info.get("prompt_calls") or 0) <= 0:
+        return False
+    if float(prompt_info.get("prompt_ewu") or 0.0) <= 0.0:
+        return False
+    if (
+        delta_5h is None
+        or delta_5h.get("delta_pct") is None
+        or delta_5h.get("window_reset")
+        or float(delta_5h["delta_pct"]) > 0.0
+    ):
+        return False
+    if delta_wk is not None:
+        if (
+            delta_wk.get("delta_pct") is None
+            or delta_wk.get("window_reset")
+            or float(delta_wk["delta_pct"]) > 0.0
+        ):
+            return False
+    return True
+
+
 def format_usage_line(
     prompt_info: dict,
     delta_5h: dict | None,
     delta_wk: dict | None,
     bucket_prefix: str = "",
     now_ts: float | None = None,
+    pending: bool = False,
 ) -> str:
     """Render a compact 1-line usage summary suitable for inline display."""
     calls = int(prompt_info.get("prompt_calls") or 0)
@@ -316,10 +344,8 @@ def format_usage_line(
     if delta_5h["window_reset"]:
         p5 = f"{bucket_prefix}5h reset ({delta_5h['remaining_pct']:.1f}% left{reset_suffix})"
     elif delta_5h["delta_pct"] is not None:
-        p5 = (
-            f"{bucket_prefix}5h {format_pct_delta(delta_5h['delta_pct'])} "
-            f"({delta_5h['remaining_pct']:.1f}% left{reset_suffix})"
-        )
+        d5_label = "pending" if (pending and float(delta_5h["delta_pct"]) <= 0.0) else format_pct_delta(delta_5h["delta_pct"])
+        p5 = f"{bucket_prefix}5h {d5_label} ({delta_5h['remaining_pct']:.1f}% left{reset_suffix})"
     else:
         p5 = f"{bucket_prefix}5h {delta_5h['remaining_pct']:.1f}% left" + (f" (resets {cd})" if cd else "")
 
@@ -328,7 +354,8 @@ def format_usage_line(
         if delta_wk["window_reset"]:
             pw = f"wk reset ({delta_wk['remaining_pct']:.1f}% left)"
         elif delta_wk["delta_pct"] is not None:
-            pw = f"wk {format_pct_delta(delta_wk['delta_pct'])} ({delta_wk['remaining_pct']:.1f}% left)"
+            dw_label = "pending" if (pending and float(delta_wk["delta_pct"]) <= 0.0) else format_pct_delta(delta_wk["delta_pct"])
+            pw = f"wk {dw_label} ({delta_wk['remaining_pct']:.1f}% left)"
         else:
             pw = f"wk {delta_wk['remaining_pct']:.1f}% left"
         parts.append(pw)
