@@ -1,0 +1,35 @@
+{
+  "habstack": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./run_hook.py session_brief",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./run_hook.py cache_guard",
+        "timeout": 5
+      },
+      {
+        "type": "command",
+        "command": "python3 ./run_hook.py drift_guard",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./run_hook.py dup_read_guard",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
