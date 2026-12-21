@@ -19,6 +19,7 @@ ALLOWED = {
     "drift_guard": "hooks.agy.drift_guard",
     "dup_read_guard": "hooks.agy.dup_read_guard",
     "session_brief": "hooks.agy.session_brief",
+    "usage_meter": "hooks.agy.usage_meter",
 }
 
 
