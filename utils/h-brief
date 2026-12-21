@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""h-brief: Tiny (<=20L) deterministic cold-start repo sit-rep + optional .habstack/handoff.md."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target", ".habstack"}
+
+
+def _run(cmd: list[str], cwd: Path) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=3)
+        return proc.returncode, proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def _detect_cmds(root: Path) -> list[str]:
+    cmds: list[str] = []
+    if (root / "pyproject.toml").is_file() or (root / "pytest.ini").is_file():
+        cmds.append("pytest")
+    if (root / "tests").is_dir() and "pytest" not in cmds:
+        cmds.append("python3 -m unittest discover -s tests")
+    pkg = root / "package.json"
+    if pkg.is_file():
+        try:
+            scripts = json.loads(pkg.read_text(encoding="utf-8", errors="replace")).get("scripts", {})
+            for name in ("test", "lint", "typecheck", "build"):
+                if name in scripts:
+                    cmds.append(f"npm run {name}")
+        except json.JSONDecodeError:
+            pass
+    mk = root / "Makefile"
+    if mk.is_file():
+        targets = []
+        for ln in mk.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = re.match(r"^([a-zA-Z0-9_-]+):", ln)
+            if m and m.group(1) in {"test", "lint", "check", "build", "fmt"}:
+                targets.append(f"make {m.group(1)}")
+        cmds.extend(targets[:3])
+    if (root / "Cargo.toml").is_file():
+        cmds.append("cargo test")
+    if (root / "go.mod").is_file():
+        cmds.append("go test ./...")
+    # Dedup preserving order
+    seen: set[str] = set()
+    out: list[str] = []
+    for c in cmds:
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out[:6]
+
+
+def build_brief(cwd: Path, include_handoff: bool = True) -> str:
+    cwd = cwd.resolve()
+    rc, top = _run(["git", "rev-parse", "--show-toplevel"], cwd)
+    in_git = rc == 0 and bool(top.strip())
+    root = Path(top.strip()) if in_git else cwd
+
+    lines: list[str] = []
+    if in_git:
+        _, br = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"], root)
+        _, sha = _run(["git", "rev-parse", "--short", "HEAD"], root)
+        _, st = _run(["git", "status", "--porcelain"], root)
+        dirty = [ln.strip() for ln in st.splitlines() if ln.strip()]
+        branch = br.strip() or "detached"
+        sha_s = sha.strip()
+        lines.append(f"repo: {root.name} | branch: {branch}@{sha_s} | dirty: {len(dirty)}")
+        if dirty:
+            sample = ", ".join(d[:40] for d in dirty[:8])
+            extra = f" (+{len(dirty)-8})" if len(dirty) > 8 else ""
+            lines.append(f"dirty: {sample}{extra}")
+        _, lg = _run(["git", "log", "-n", "3", "--oneline"], root)
+        commits = [ln.strip()[:90] for ln in lg.splitlines() if ln.strip()]
+        if commits:
+            lines.append("commits:")
+            lines.extend(f"  {c}" for c in commits)
+    else:
+        lines.append(f"repo: {root.name} | branch: nogit")
+
+    cmds = _detect_cmds(root)
+    if cmds:
+        lines.append("cmds: " + " | ".join(cmds))
+
+    entries = []
+    try:
+        for p in sorted(root.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+            if p.name in SKIP_DIRS or p.name.startswith(".habstack"):
+                continue
+            entries.append(p.name + ("/" if p.is_dir() else ""))
+    except OSError:
+        pass
+    if entries:
+        shown = entries[:15]
+        extra = f" (+{len(entries)-15})" if len(entries) > 15 else ""
+        lines.append("tree: " + " ".join(shown) + extra)
+
+    lines = lines[:20]
+
+    if include_handoff:
+        hpath = root / ".habstack" / "handoff.md"
+        if hpath.is_file():
+            htext = hpath.read_text(encoding="utf-8", errors="replace").splitlines()[:35]
+            if htext:
+                lines.append("--- handoff ---")
+                lines.extend(htext)
+
+    return "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Deterministic cold-start repo sit-rep.")
+    parser.add_argument("--cwd", type=Path, default=Path.cwd())
+    parser.add_argument("--no-handoff", action="store_true")
+    args = parser.parse_args()
+    sys.stdout.write(build_brief(args.cwd, include_handoff=not args.no_handoff))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""h-route: Harness-agnostic, future-proof model architecture router (pure stdlib)."""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+import json
+from pathlib import Path
+import sqlite3
+import statistics
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_DB = REPO_ROOT / "telemetry" / "ledger.sqlite"
+DEFAULT_MODELS = REPO_ROOT / "telemetry" / "models.json"
+VALID_TASKS = ("build", "refactor", "debug", "edit", "review", "mechanical")
+VALID_COMPLEXITY = ("low", "med", "high")
+
+
+def _load_catalog(models_path: Path) -> dict:
+    with models_path.open("r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _open_db(db_path: Path) -> sqlite3.Connection | None:
+    if not db_path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if not {"sessions", "turns"}.issubset(tables):
+            conn.close()
+            return None
+        return conn
+    except sqlite3.Error:
+        return None
+
+
+def _detect_harness(conn: sqlite3.Connection | None, catalog: dict) -> str:
+    if conn is not None:
+        try:
+            row = conn.execute(
+                "SELECT harness FROM sessions WHERE harness IS NOT NULL ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
+            if row and row["harness"] in catalog.get("harnesses", {}):
+                return str(row["harness"])
+        except sqlite3.Error:
+            pass
+    return "generic"
+
+
+def _latest_ctx(conn: sqlite3.Connection | None, harness: str) -> int:
+    if conn is None:
+        return 0
+    try:
+        row = conn.execute(
+            """
+            SELECT t.context_tokens
+            FROM turns t
+            JOIN sessions s ON t.session_id = s.session_id
+            WHERE s.harness = ?
+            ORDER BY s.started_at DESC, t.turn_index DESC
+            LIMIT 1
+            """,
+            (harness,),
+        ).fetchone()
+        if row and row["context_tokens"] is not None:
+            return max(0, int(row["context_tokens"]))
+    except sqlite3.Error:
+        pass
+    return 0
+
+
+def _calibrate_from_db(
+    conn: sqlite3.Connection | None,
+    harness: str,
+    cold_prior: float,
+    warm_delta_default: int,
+) -> tuple[float, int, int, str]:
+    """Return (cold_switch_rate, warm_delta_tokens, switch_count, source)."""
+    if conn is None:
+        return cold_prior, warm_delta_default, 0, "prior"
+    try:
+        rows = conn.execute(
+            """
+            SELECT t.session_id, t.turn_index, t.model, t.uncached_input,
+                   t.cache_read_input, t.context_tokens
+            FROM turns t
+            JOIN sessions s ON t.session_id = s.session_id
+            WHERE s.harness = ? AND t.model IS NOT NULL
+            ORDER BY t.session_id, t.turn_index
+            """,
+            (harness,),
+        ).fetchall()
+    except sqlite3.Error:
+        return cold_prior, warm_delta_default, 0, "prior"
+
+    total_switches = 0
+    cold_switches = 0
+    warm_deltas: list[int] = []
+    prev_sid = None
+    prev_model = None
+    for r in rows:
+        sid = r["session_id"]
+        model = r["model"]
+        ctx = int(r["context_tokens"] or 0)
+        uncached = int(r["uncached_input"] or 0)
+        cr = int(r["cache_read_input"] or 0)
+        if sid == prev_sid and prev_model is not None:
+            if model != prev_model:
+                if ctx > 15000:
+                    total_switches += 1
+                    if cr == 0:
+                        cold_switches += 1
+            elif cr > 0:
+                warm_deltas.append(uncached)
+        prev_sid = sid
+        prev_model = model
+
+    cold_rate = (cold_switches / total_switches) if total_switches >= 3 else cold_prior
+    source = "db" if total_switches >= 3 else "prior"
+    warm_delta = int(statistics.median(warm_deltas)) if warm_deltas else warm_delta_default
+    return cold_rate, max(0, warm_delta), total_switches, source
+
+
+def _resolve_ratios(
+    catalog: dict,
+    harness: str,
+    ratio_override: float | None,
+    cr_override: float | None,
+    cw_override: float | None,
+) -> tuple[dict, dict, str]:
+    defaults = catalog.get("defaults", {})
+    harnesses = catalog.get("harnesses", {})
+    entry = harnesses.get(harness) or harnesses.get("generic", {})
+    tiers = entry.get("tiers", {})
+    split = entry.get("split", {"supported": True, "planner_tier": "frontier", "executor_tier": "fast", "cold_switch_prior": 0.8})
+
+    p_tier_name = split.get("planner_tier", "frontier")
+    e_tier_name = split.get("executor_tier", "fast")
+    planner = tiers.get(p_tier_name, {})
+    balanced = tiers.get("balanced", {})
+    executor = tiers.get(e_tier_name, {})
+
+    def _has_pricing(t: dict) -> bool:
+        p = t.get("pricing")
+        return isinstance(p, dict) and all(k in p for k in ("input", "cache_write", "cache_read", "output")) and float(p["input"]) > 0
+
+    def_tier = float(defaults.get("tier_mult", 2.5))
+    def_out = float(defaults.get("out_mult", 5.0))
+    def_cr = float(defaults.get("cr_mult", 0.1))
+    def_cw = float(defaults.get("cw_mult", 1.0))
+
+    if ratio_override is None and _has_pricing(planner) and _has_pricing(balanced) and _has_pricing(executor):
+        ep = executor["pricing"]
+        bp = balanced["pricing"]
+        pp = planner["pricing"]
+        exec_in = float(ep["input"])
+        ratios = {
+            "r_planner": float(pp["input"]) / exec_in,
+            "r_solo": float(bp["input"]) / exec_in,
+            "out_mult": float(ep["output"]) / exec_in,
+            "cr_mult": float(ep["cache_read"]) / exec_in,
+            "cw_mult": float(ep["cache_write"]) / exec_in,
+        }
+        confidence = "exact"
+    elif ratio_override is not None or any(isinstance(t.get("ratios"), dict) for t in (planner, balanced, executor)):
+        er = executor.get("ratios") or {}
+        br = balanced.get("ratios") or {}
+        pr = planner.get("ratios") or {}
+        base_mult = float(er.get("tier_mult", 1.0)) or 1.0
+        r_planner = float(ratio_override) if ratio_override is not None else float(pr.get("tier_mult", def_tier)) / base_mult
+        r_solo = float(ratio_override) if ratio_override is not None else float(br.get("tier_mult", def_tier)) / base_mult
+        ratios = {
+            "r_planner": r_planner,
+            "r_solo": r_solo,
+            "out_mult": float(er.get("out_mult", def_out)),
+            "cr_mult": float(er.get("cr_mult", def_cr)),
+            "cw_mult": float(er.get("cw_mult", def_cw)),
+        }
+        confidence = "ratio"
+    else:
+        ratios = {
+            "r_planner": def_tier,
+            "r_solo": def_tier,
+            "out_mult": def_out,
+            "cr_mult": def_cr,
+            "cw_mult": def_cw,
+        }
+        confidence = "heuristic"
+
+    if cr_override is not None:
+        ratios["cr_mult"] = float(cr_override)
+    if cw_override is not None:
+        ratios["cw_mult"] = float(cw_override)
+
+    meta = {
+        "split_supported": bool(split.get("supported", True)),
+        "cold_switch_prior": float(split.get("cold_switch_prior", defaults.get("cold_switch_rate", 0.8))),
+        "fast_id": str(executor.get("id", "fast-executor")),
+        "balanced_id": str(balanced.get("id", "balanced-solo")),
+        "frontier_id": str(planner.get("id", "frontier-planner")),
+    }
+    return ratios, meta, confidence
+
+
+def _estimate_files_from_spec(spec_path: Path) -> int:
+    text = spec_path.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    headings = sum(1 for ln in lines if ln.lstrip().startswith("#"))
+    return max(2, min(30, len(lines) // 25 + headings))
+
+
+def _workload_defaults(task: str, complexity: str, files: int | None) -> tuple[int, int, int]:
+    if task == "build":
+        turns = max(4, min(20, files or 8))
+        out_per_turn = 2000
+        plan_tok = 2500 if complexity == "low" else 4000
+    elif task == "refactor":
+        turns = max(4, min(18, files or 7))
+        out_per_turn = 1400
+        plan_tok = 3500
+    elif task == "debug":
+        turns = 3
+        out_per_turn = 450
+        plan_tok = 1500
+    elif task == "edit":
+        turns = max(2, min(6, files or 3))
+        out_per_turn = 600
+        plan_tok = 1500
+    elif task == "review":
+        turns = 2
+        out_per_turn = 900
+        plan_tok = 0
+    else:  # mechanical
+        turns = max(4, files or 6)
+        out_per_turn = 1200
+        plan_tok = 1000
+    return turns, out_per_turn, plan_tok
+
+
+def _break_even(
+    ctx: int,
+    turns: int,
+    out_tok: int,
+    out_per_turn: int,
+    plan_tok: int,
+    cold_rate: float,
+    warm_delta: int,
+    ratios: dict,
+) -> tuple[float, float, int | None]:
+    tax = cold_rate * ratios["cw_mult"] * ctx + ratios["r_planner"] * ratios["out_mult"] * plan_tok
+    delta_r = max(0.0, ratios["r_solo"] - 1.0)
+    save = delta_r * (
+        ratios["out_mult"] * out_tok
+        + ratios["cr_mult"] * max(0, turns - 1) * ctx
+        + ratios["cw_mult"] * max(0, turns - 1) * warm_delta
+    )
+    if delta_r <= 0.0:
+        return tax, save, None
+    min_turns = None
+    for e in range(1, 101):
+        e_save = delta_r * (
+            ratios["out_mult"] * (e * out_per_turn)
+            + ratios["cr_mult"] * max(0, e - 1) * ctx
+            + ratios["cw_mult"] * max(0, e - 1) * warm_delta
+        )
+        if e_save >= tax:
+            min_turns = e
+            break
+    return tax, save, min_turns
+
+
+def _export_priors(conn: sqlite3.Connection | None) -> dict:
+    """Emit strictly PII-free aggregate priors grouped by (harness, model)."""
+    if conn is None:
+        return {"schema_version": 1, "priors": []}
+
+    rows = conn.execute(
+        """
+        SELECT s.harness, t.session_id, t.turn_index, t.model,
+               t.uncached_input, t.cache_read_input, t.visible_output,
+               t.thinking_output, t.context_tokens
+        FROM turns t
+        JOIN sessions s ON t.session_id = s.session_id
+        WHERE t.model IS NOT NULL
+        ORDER BY s.harness, t.session_id, t.turn_index
+        """
+    ).fetchall()
+
+    stats: dict[tuple[str, str], dict] = defaultdict(
+        lambda: {
+            "turns": 0,
+            "ctx_sum": 0,
+            "uncached_sum": 0,
+            "cr_sum": 0,
+            "out_sum": 0,
+            "switches_in": 0,
+            "cold_switches_in": 0,
+            "warm_deltas": [],
+        }
+    )
+    prev_key = None
+    prev_model = None
+    for r in rows:
+        harness = str(r["harness"])
+        sid = str(r["session_id"])
+        model = str(r["model"])
+        ctx = int(r["context_tokens"] or 0)
+        uncached = int(r["uncached_input"] or 0)
+        cr = int(r["cache_read_input"] or 0)
+        out = int(r["visible_output"] or 0) + int(r["thinking_output"] or 0)
+
+        st = stats[(harness, model)]
+        st["turns"] += 1
+        st["ctx_sum"] += ctx
+        st["uncached_sum"] += uncached
+        st["cr_sum"] += cr
+        st["out_sum"] += out
+
+        cur_key = (harness, sid)
+        if cur_key == prev_key and prev_model is not None:
+            if model != prev_model:
+                if ctx > 15000:
+                    st["switches_in"] += 1
+                    if cr == 0:
+                        st["cold_switches_in"] += 1
+            elif cr > 0:
+                st["warm_deltas"].append(uncached)
+        prev_key = cur_key
+        prev_model = model
+
+    priors = []
+    for (harness, model), st in sorted(stats.items()):
+        turns = st["turns"]
+        total_in = st["uncached_sum"] + st["cr_sum"]
+        cache_hit = round(st["cr_sum"] / total_in, 4) if total_in > 0 else 0.0
+        cold_sw_rate = (
+            round(st["cold_switches_in"] / st["switches_in"], 4) if st["switches_in"] > 0 else None
+        )
+        med_delta = int(statistics.median(st["warm_deltas"])) if st["warm_deltas"] else None
+        priors.append(
+            {
+                "harness": harness,
+                "model": model,
+                "turns": turns,
+                "avg_ctx": int(round(st["ctx_sum"] / turns)) if turns else 0,
+                "cache_hit_rate": cache_hit,
+                "cold_switch_rate": cold_sw_rate,
+                "avg_out_per_turn": int(round(st["out_sum"] / turns)) if turns else 0,
+                "median_warm_delta": med_delta,
+            }
+        )
+    return {"schema_version": 1, "priors": priors}
+
+
+def recommend(args: argparse.Namespace) -> dict:
+    catalog = _load_catalog(args.models)
+    conn = _open_db(args.db)
+    try:
+        if args.export_priors:
+            return _export_priors(conn)
+
+        req_harness = args.harness
+        if req_harness == "auto":
+            harness = _detect_harness(conn, catalog)
+        elif req_harness in catalog.get("harnesses", {}):
+            harness = req_harness
+        else:
+            harness = "generic"
+
+        ratios, meta, confidence = _resolve_ratios(
+            catalog, harness, args.ratio, args.cr_mult, args.cw_mult
+        )
+
+        if args.ctx == "auto":
+            ctx = _latest_ctx(conn, harness)
+        else:
+            try:
+                ctx = max(0, int(args.ctx))
+            except ValueError as exc:
+                raise SystemExit(f"invalid --ctx value: {args.ctx}") from exc
+
+        files = args.files
+        if files is None and args.spec is not None:
+            if not args.spec.is_file():
+                raise SystemExit(f"spec file not found: {args.spec}")
+            files = _estimate_files_from_spec(args.spec)
+
+        def_turns, def_out_per_turn, def_plan_tok = _workload_defaults(
+            args.task, args.complexity, files
+        )
+        turns = max(1, args.turns if args.turns is not None else def_turns)
+        out_tok = max(0, args.out_tok if args.out_tok is not None else turns * def_out_per_turn)
+        out_per_turn = max(1, out_tok // turns) if turns else def_out_per_turn
+        plan_tok = max(0, args.plan_tok if args.plan_tok is not None else def_plan_tok)
+
+        warm_default = int(catalog.get("defaults", {}).get("warm_delta_tokens", 3500))
+        emp_cold, warm_delta, sw_count, cal_source = _calibrate_from_db(
+            conn, harness, meta["cold_switch_prior"], warm_default
+        )
+        cold_rate = max(0.0, min(1.0, args.cold_rate)) if args.cold_rate is not None else emp_cold
+
+        tax, save, min_turns = _break_even(
+            ctx, turns, out_tok, out_per_turn, plan_tok, cold_rate, warm_delta, ratios
+        )
+        delta_r = max(0.0, ratios["r_solo"] - 1.0)
+        save_tax_ratio = (save / tax) if tax > 0 else (99.0 if save > 0 else 0.0)
+
+        if args.task == "mechanical" or (args.complexity == "low" and args.task in {"edit", "build"}):
+            tier = "FAST_SOLO"
+            models_label = meta["fast_id"]
+            why = f"{args.task}/{args.complexity} fits fast tier without planner overhead"
+        elif (
+            meta["split_supported"]
+            and delta_r > 0
+            and args.complexity in {"med", "high"}
+            and args.task in {"build", "refactor"}
+            and ctx < 150000
+            and save >= 0.90 * tax
+        ):
+            tier = "SPLIT_ORCH"
+            models_label = f"{meta['frontier_id']} (plan) + {meta['fast_id']} (exec)"
+            why = f"batch ({turns}t, {out_tok} out) amortizes handoff tax at ctx={ctx // 1000}k"
+        elif args.complexity == "high" and (
+            args.task == "review" or ctx >= 120000 or save < 0.90 * tax
+        ):
+            tier = "DEEP_SOLO"
+            models_label = meta["frontier_id"]
+            if ctx >= 120000:
+                why = f"high-complexity at deep ctx ({ctx // 1000}k); avoid cold handoff tax"
+            elif args.task == "review":
+                why = "high-complexity review benefits from single frontier pass"
+            else:
+                why = "split fails break-even; keep single frontier reasoning context"
+        else:
+            tier = "BALANCED_SOLO"
+            models_label = meta["balanced_id"]
+            if ctx >= 120000:
+                why = f"deep ctx ({ctx // 1000}k) favors warm single-model cache continuity"
+            else:
+                why = f"{args.task}/{args.complexity} favors warm solo execution over split handoff"
+
+        hint = None
+        if (
+            tier != "SPLIT_ORCH"
+            and meta["split_supported"]
+            and delta_r > 0
+            and ctx >= 120000
+            and args.task in {"build", "refactor"}
+            and args.complexity in {"med", "high"}
+        ):
+            f_tax, f_save, _ = _break_even(
+                0, turns, out_tok, out_per_turn, plan_tok, cold_rate, warm_delta, ratios
+            )
+            if f_save >= 0.90 * f_tax:
+                hint = "start fresh session (/new) to unlock SPLIT_ORCH without cold-ctx tax"
+
+        return {
+            "tier": tier,
+            "confidence": confidence,
+            "harness": harness,
+            "requested_harness": req_harness,
+            "models": models_label,
+            "subagents": meta["fast_id"],
+            "why": why,
+            "hint": hint,
+            "inputs": {
+                "task": args.task,
+                "complexity": args.complexity,
+                "ctx": ctx,
+                "files": files,
+                "turns": turns,
+                "out_tok": out_tok,
+                "plan_tok": plan_tok,
+            },
+            "calibration": {
+                "source": "cli" if args.cold_rate is not None else cal_source,
+                "cold_switch_rate": round(cold_rate, 4),
+                "switch_samples": sw_count,
+                "warm_delta_tokens": warm_delta,
+                "r_planner": round(ratios["r_planner"], 3),
+                "r_solo": round(ratios["r_solo"], 3),
+                "out_mult": round(ratios["out_mult"], 3),
+                "cr_mult": round(ratios["cr_mult"], 3),
+                "cw_mult": round(ratios["cw_mult"], 3),
+            },
+            "break_even": {
+                "min_exec_turns": min_turns,
+                "tax_units": round(tax, 1),
+                "save_units": round(save, 1),
+                "save_to_tax": round(save_tax_ratio, 2),
+            },
+        }
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _format_text(res: dict) -> str:
+    be = res["break_even"]
+    cal = res["calibration"]
+    inp = res["inputs"]
+    min_t = f">={be['min_exec_turns']}" if be["min_exec_turns"] is not None else "n/a"
+    lines = [
+        f"tier: {res['tier']} | confidence: {res['confidence']} | harness: {res['harness']}",
+        f"models: {res['models']}",
+        (
+            f"break-even: split needs {min_t} exec turns at ctx={inp['ctx'] // 1000}k "
+            f"(cold={int(round(cal['cold_switch_rate'] * 100))}%, "
+            f"R={cal['r_solo']:.1f}x, save/tax={be['save_to_tax']:.2f}x)"
+        ),
+        f"why: {res['why']}",
+        f"subagents: {res['subagents']} (isolated reads/slices)",
+    ]
+    if res.get("hint"):
+        lines.append(f"hint: {res['hint']}")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Recommend solo vs split model architecture using break-even cache math."
+    )
+    parser.add_argument("--harness", default="auto", help="Harness name or 'auto'.")
+    parser.add_argument("--task", choices=VALID_TASKS, default="build")
+    parser.add_argument("--complexity", choices=VALID_COMPLEXITY, default="med")
+    parser.add_argument("--ctx", default="0", help="Context tokens or 'auto'.")
+    parser.add_argument("--files", type=int, default=None)
+    parser.add_argument("--spec", type=Path, default=None)
+    parser.add_argument("--turns", type=int, default=None)
+    parser.add_argument("--out-tok", type=int, default=None)
+    parser.add_argument("--plan-tok", type=int, default=None)
+    parser.add_argument("--ratio", type=float, default=None, help="Planner/solo to executor cost ratio.")
+    parser.add_argument("--cr-mult", type=float, default=None, help="Cache-read / input cost multiplier.")
+    parser.add_argument("--cw-mult", type=float, default=None, help="Cache-write / input cost multiplier.")
+    parser.add_argument("--cold-rate", type=float, default=None, help="Cold-switch probability [0, 1].")
+    parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+    parser.add_argument("--models", type=Path, default=DEFAULT_MODELS)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--export-priors", action="store_true", help="Emit PII-free aggregate priors JSON.")
+    args = parser.parse_args()
+
+    res = recommend(args)
+    if args.export_priors or args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(_format_text(res))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

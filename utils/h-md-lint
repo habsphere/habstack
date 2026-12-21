@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""h-md-lint: Enforce size and anti-diary hygiene caps on markdown files."""
+
+from __future__ import annotations
+
+import argparse
+import math
+from pathlib import Path
+import re
+import sys
+
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target", "archive"}
+ROOT_INSTRUCTION_FILES = {"CLAUDE.md", "AGENTS.md", "GEMINI.md"}
+_DATE_LINE_RE = re.compile(r"^\s*(?:#+|-|\*)\s+.*20\d\d-\d\d-\d\d")
+
+
+def _est_tokens(text: str) -> int:
+    return max(1, math.ceil(len(text) / 4)) if text else 0
+
+
+def _iter_md(root: Path, paths: list[Path]) -> list[Path]:
+    if paths:
+        out: list[Path] = []
+        for p in paths:
+            rp = p if p.is_absolute() else (root / p)
+            if rp.is_file():
+                out.append(rp)
+            elif rp.is_dir():
+                out.extend(sorted(rp.rglob("*.md")))
+        return out
+    found: list[Path] = []
+    for p in sorted(root.rglob("*.md")):
+        if any(part in SKIP_DIRS for part in p.parts):
+            continue
+        found.append(p)
+    return found
+
+
+def check_file(path: Path, root: Path, max_bytes: int) -> list[str]:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    nbytes = len(text.encode("utf-8"))
+    lines = len(text.splitlines())
+    try:
+        rel = str(path.relative_to(root))
+    except ValueError:
+        rel = str(path)
+
+    issues: list[str] = []
+    if rel.endswith(".habstack/handoff.md") or rel == ".habstack/handoff.md":
+        if nbytes > 1800 or lines > 35:
+            issues.append(f"OVER {rel} {lines}L/{nbytes}B (cap 35L/1800B)")
+    elif path.parent == root and path.name in ROOT_INSTRUCTION_FILES:
+        if nbytes > 2048:
+            issues.append(f"OVER {rel} {nbytes}B/2048B")
+    elif rel.startswith("rules/") and path.suffix == ".md":
+        tok = _est_tokens(text)
+        if tok > 300:
+            issues.append(f"OVER {rel} {tok}tok/300tok")
+    else:
+        if nbytes > max_bytes:
+            issues.append(f"OVER {rel} {nbytes}B/{max_bytes}B")
+
+    date_hits = sum(1 for ln in text.splitlines() if _DATE_LINE_RE.match(ln))
+    if date_hits > 5:
+        issues.append(f"DIARY {rel} {date_hits} dated entries (overwrite-only)")
+    return issues
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Check markdown files for size/diary bloat.")
+    parser.add_argument("--cwd", type=Path, default=Path.cwd())
+    parser.add_argument("--max-bytes", type=int, default=8192)
+    parser.add_argument("paths", nargs="*", type=Path)
+    args = parser.parse_args()
+
+    root = args.cwd.resolve()
+    files = _iter_md(root, args.paths)
+    violations: list[str] = []
+    for f in files:
+        violations.extend(check_file(f, root, args.max_bytes))
+
+    if not violations:
+        print(f"OK ({len(files)} md checked)")
+        return 0
+    for v in violations:
+        print(v)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

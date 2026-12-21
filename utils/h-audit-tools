@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""h-audit-tools: Rank tool calls by realized (and live projected) EWU injected into context."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from telemetry.attribution import compute_projected_tool_ewu, estimate_remaining_turns
+from telemetry.schema import DEFAULT_DB_PATH, HARNESS_WEIGHTS, init_db
+
+
+def _fmt_ewu(x: float) -> str:
+    if x >= 1_000_000:
+        return f"{x / 1_000_000:.2f}M"
+    if x >= 1_000:
+        return f"{x / 1_000:.1f}k"
+    return f"{x:.1f}"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Audit tool calls by EWU and bytes injected into context.")
+    parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
+    parser.add_argument("--session", type=str, default=None, help="Filter by session_id (prefix match).")
+    parser.add_argument("--top", type=int, default=15)
+    parser.add_argument("--by-command", action="store_true", help="Group by command_summary.")
+    parser.add_argument("--by-call", action="store_true", help="Show top individual tool calls.")
+    parser.add_argument("--json", action="store_true", help="Output JSON.")
+    args = parser.parse_args()
+
+    conn = init_db(args.db)
+
+    session_row = None
+    where_sql = ""
+    params: list = []
+    if args.session:
+        session_row = conn.execute(
+            "SELECT * FROM sessions WHERE session_id LIKE ? ORDER BY started_at DESC LIMIT 1",
+            (f"{args.session}%",),
+        ).fetchone()
+        if session_row is None:
+            print(f"No session matching prefix '{args.session}'", file=sys.stderr)
+            return 1
+        where_sql = "WHERE session_id = ?"
+        params = [session_row["session_id"]]
+
+    is_ongoing = bool(session_row and session_row["is_ongoing"])
+    remaining_turns = 0.0
+    prior_source = ""
+    last_compaction = 0
+    weights = HARNESS_WEIGHTS.get(session_row["harness"], HARNESS_WEIGHTS["agy"]) if session_row else HARNESS_WEIGHTS["agy"]
+    if is_ongoing and session_row is not None:
+        remaining_turns, prior_source = estimate_remaining_turns(conn, int(session_row["turn_count"]))
+        lc = conn.execute(
+            "SELECT COALESCE(MAX(turn_index), 0) FROM turns WHERE session_id = ? AND compaction_event = 1",
+            (session_row["session_id"],),
+        ).fetchone()[0]
+        last_compaction = int(lc or 0)
+
+    total_ewu = float(
+        conn.execute(f"SELECT COALESCE(SUM(realized_ewu), 0.0) FROM tool_calls {where_sql}", params).fetchone()[0]
+    )
+
+    if args.by_call:
+        mode = "by_call"
+        rows = conn.execute(
+            f"""
+            SELECT session_id, turn_index, tool_name, command_summary, tool_bytes, est_tokens,
+                   lifetime_turns, eviction_turn, cache_miss_recharges, realized_ewu
+            FROM tool_calls
+            {where_sql}
+            ORDER BY realized_ewu DESC
+            LIMIT ?
+            """,
+            [*params, args.top],
+        ).fetchall()
+        items = []
+        for r in rows:
+            item = dict(r)
+            if is_ongoing and int(r["turn_index"]) >= last_compaction:
+                item["projected_ewu"] = compute_projected_tool_ewu(
+                    int(r["est_tokens"]), float(r["realized_ewu"]), remaining_turns, weights
+                )
+            elif is_ongoing:
+                item["projected_ewu"] = float(r["realized_ewu"])
+            items.append(item)
+    else:
+        group_col = "command_summary" if args.by_command else "tool_name"
+        mode = "by_command" if args.by_command else "by_tool"
+        rows = conn.execute(
+            f"""
+            SELECT
+                {group_col} AS label,
+                COUNT(*) AS calls,
+                SUM(tool_bytes) AS total_bytes,
+                AVG(tool_bytes) AS avg_bytes,
+                AVG(lifetime_turns) AS avg_lifetime,
+                SUM(cache_miss_recharges) AS recharges,
+                SUM(realized_ewu) AS realized_ewu,
+                SUM(CASE WHEN ? = 1 AND turn_index >= ? THEN est_tokens ELSE 0 END) AS live_est_tokens
+            FROM tool_calls
+            {where_sql}
+            GROUP BY {group_col}
+            ORDER BY realized_ewu DESC
+            LIMIT ?
+            """,
+            [1 if is_ongoing else 0, last_compaction, *params, args.top],
+        ).fetchall()
+        items = []
+        for r in rows:
+            item = {
+                "label": r["label"] or "(unknown)",
+                "calls": int(r["calls"]),
+                "total_bytes": int(r["total_bytes"] or 0),
+                "avg_bytes": round(float(r["avg_bytes"] or 0.0), 1),
+                "avg_lifetime": round(float(r["avg_lifetime"] or 0.0), 2),
+                "cache_miss_recharges": int(r["recharges"] or 0),
+                "realized_ewu": round(float(r["realized_ewu"] or 0.0), 2),
+                "pct_tool_ewu": round(100.0 * float(r["realized_ewu"] or 0.0) / total_ewu, 2) if total_ewu else 0.0,
+            }
+            if is_ongoing:
+                item["projected_ewu"] = compute_projected_tool_ewu(
+                    int(r["live_est_tokens"] or 0), item["realized_ewu"], remaining_turns, weights
+                )
+            items.append(item)
+
+    conn.close()
+
+    if args.json:
+        payload = {
+            "mode": mode,
+            "session": session_row["session_id"] if session_row else None,
+            "is_ongoing": is_ongoing,
+            "remaining_turns_prior": remaining_turns if is_ongoing else None,
+            "prior_source": prior_source if is_ongoing else None,
+            "total_tool_realized_ewu": round(total_ewu, 2),
+            "items": items,
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    header_suffix = f" [session={session_row['session_id'][:8]}]" if session_row else " [all sessions]"
+    print(f"=== h-audit-tools ({mode}){header_suffix} | total_tool_ewu={_fmt_ewu(total_ewu)} ===")
+    if is_ongoing:
+        print(f"LIVE SESSION: showing accrued EWU + projected EWU (prior=+{remaining_turns:.1f} turns via {prior_source})")
+
+    if args.by_call:
+        extra_hdr = "  ProjEWU" if is_ongoing else ""
+        print(f"{'Sess':<9} {'Turn':>4} {'Life':>4} {'KB':>7} {'RealEWU':>9}{extra_hdr}  Summary")
+        for it in items:
+            extra_val = f" {_fmt_ewu(it['projected_ewu']):>8}" if is_ongoing else ""
+            summary = f"{it['tool_name']} ({it['command_summary']})"
+            print(
+                f"{it['session_id'][:8]:<9} {it['turn_index']:>4} {it['lifetime_turns']:>4} "
+                f"{it['tool_bytes']/1024.0:>7.1f} {_fmt_ewu(it['realized_ewu']):>9}{extra_val}  {summary[:60]}"
+            )
+    else:
+        col_name = "Command" if args.by_command else "Tool"
+        extra_hdr = f" {'ProjEWU':>9}" if is_ongoing else ""
+        print(f"{col_name:<34} {'Calls':>6} {'TotalKB':>9} {'AvgB':>7} {'AvgLife':>7} {'RealEWU':>9} {'%EWU':>6}{extra_hdr}")
+        for it in items:
+            extra_val = f" {_fmt_ewu(it['projected_ewu']):>9}" if is_ongoing else ""
+            print(
+                f"{it['label'][:34]:<34} {it['calls']:>6} {it['total_bytes']/1024.0:>9.1f} "
+                f"{it['avg_bytes']:>7.0f} {it['avg_lifetime']:>7.1f} {_fmt_ewu(it['realized_ewu']):>9} "
+                f"{it['pct_tool_ewu']:>5.1f}%{extra_val}"
+            )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

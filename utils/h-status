@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""h-status: Pure stdlib 1-line passive status checker for latest agy session context/TTL."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+import time
+
+DEFAULT_AGY_DIR = Path.home() / ".gemini" / "antigravity-cli"
+
+
+def _find_latest_transcript(agy_dir: Path) -> Path | None:
+    brain = agy_dir / "brain"
+    if not brain.is_dir():
+        return None
+    best: tuple[float, Path] | None = None
+    for sdir in brain.iterdir():
+        if not sdir.is_dir():
+            continue
+        for name in ("transcript_full.jsonl", "transcript.jsonl"):
+            p = sdir / ".system_generated" / "logs" / name
+            if p.is_file():
+                mt = p.stat().st_mtime
+                if best is None or mt > best[0]:
+                    best = (mt, p)
+                break
+    return best[1] if best else None
+
+
+def _last_ctx_and_ts(path: Path) -> tuple[int, float]:
+    last_ctx = 0
+    last_ts = path.stat().st_mtime
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if rec.get("type") in {"PLANNER_RESPONSE", "CHECKPOINT"}:
+                last_ctx = int(rec.get("input_tokens") or 0) + int(rec.get("cache_read_tokens") or 0)
+                ts = rec.get("created_at")
+                if ts:
+                    try:
+                        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                        last_ts = dt.timestamp()
+                    except ValueError:
+                        pass
+    return last_ctx, last_ts
+
+
+def format_status(ctx: int, idle_sec: float, warn_ctx: int = 50000, ttl_sec: int = 300) -> str:
+    k = ctx // 1000
+    mins = int(max(0, idle_sec) // 60)
+    if ctx >= warn_ctx and idle_sec >= ttl_sec:
+        return f"ctx {k}k TTL dead ({mins}m) -> drop chat"
+    if ctx >= 100000:
+        return f"ctx {k}k cap -> handoff + new chat"
+    if ctx >= 60000:
+        return f"ctx {k}k warm ({mins}m) -> plan handoff"
+    return f"ctx {k}k ok"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="1-line passive status for active agy session.")
+    parser.add_argument("--agy-dir", type=Path, default=DEFAULT_AGY_DIR)
+    parser.add_argument("--transcript", type=Path, default=None)
+    parser.add_argument("--warn-ctx", type=int, default=50000)
+    parser.add_argument("--ttl-sec", type=int, default=300)
+    parser.add_argument("--title", action="store_true", help="Emit ANSI terminal title escape.")
+    args = parser.parse_args()
+
+    tpath = args.transcript or _find_latest_transcript(args.agy_dir)
+    if tpath is None or not tpath.is_file():
+        print("no active transcript")
+        return 0
+
+    ctx, last_ts = _last_ctx_and_ts(tpath)
+    msg = format_status(ctx, time.time() - last_ts, warn_ctx=args.warn_ctx, ttl_sec=args.ttl_sec)
+    if args.title:
+        sys.stdout.write(f"\033]0;habstack: {msg}\007")
+        sys.stdout.flush()
+    else:
+        print(msg)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

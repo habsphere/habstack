@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""h-trim: Strip ANSI/progress noise and cap command output bytes/lines."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def clean_and_trim(text: str, max_bytes: int = 3072, max_lines: int = 80) -> str:
+    text = _ANSI_RE.sub("", text or "")
+    raw_lines = text.splitlines()
+    cleaned: list[str] = []
+    prev_blank = False
+    for ln in raw_lines:
+        if "\r" in ln:
+            ln = ln.split("\r")[-1]
+        is_blank = not ln.strip()
+        if is_blank and prev_blank:
+            continue
+        cleaned.append(ln)
+        prev_blank = is_blank
+
+    orig_bytes = len("\n".join(cleaned).encode("utf-8"))
+    orig_lines = len(cleaned)
+    joined = "\n".join(cleaned)
+    if orig_lines <= max_lines and orig_bytes <= max_bytes:
+        return (joined + "\n") if joined else ""
+
+    head_n = max(1, int(max_lines * 0.65))
+    tail_n = max(1, max_lines - head_n)
+    if orig_lines > max_lines:
+        head = cleaned[:head_n]
+        tail = cleaned[-tail_n:]
+        cut_lines = orig_lines - (len(head) + len(tail))
+        cut_bytes = max(0, orig_bytes - len("\n".join(head + tail).encode("utf-8")))
+        result = "\n".join(head + [f"... [{cut_lines} lines / {cut_bytes}B cut]"] + tail)
+    else:
+        result = joined
+
+    # Enforce hard byte cap keeping head (65%) + tail (35%)
+    encoded = result.encode("utf-8")
+    if len(encoded) > max_bytes:
+        head_b = int(max_bytes * 0.65)
+        tail_b = max_bytes - head_b - 40
+        if tail_b < 0:
+            tail_b = 0
+        h = encoded[:head_b].decode("utf-8", errors="ignore")
+        t = encoded[-tail_b:].decode("utf-8", errors="ignore") if tail_b > 0 else ""
+        cut_b = max(0, orig_bytes - len(h.encode("utf-8")) - len(t.encode("utf-8")))
+        result = f"{h}\n... [{cut_b}B cut]\n{t}"
+
+    return result.rstrip("\n") + "\n"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Strip noise and cap output bytes/lines.")
+    parser.add_argument("--max-bytes", type=int, default=3072)
+    parser.add_argument("--max-lines", type=int, default=80)
+    parser.add_argument("cmd", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+
+    cmd = list(args.cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+
+    if cmd:
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        merged = (proc.stdout or "") + (proc.stderr or "")
+        sys.stdout.write(clean_and_trim(merged, max_bytes=args.max_bytes, max_lines=args.max_lines))
+        return proc.returncode
+
+    data = sys.stdin.read()
+    sys.stdout.write(clean_and_trim(data, max_bytes=args.max_bytes, max_lines=args.max_lines))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

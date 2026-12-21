@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""h-handoff: Compact overwrite-only .habstack/handoff.md writer, validator, and 0-token extractor."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+MAX_LINES = 35
+MAX_BYTES = 1800
+_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+
+
+def _git_info(cwd: Path) -> tuple[Path, str, str, list[str]]:
+    """Return (project_root, branch, short_sha, dirty_lines)."""
+    try:
+        top = subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if top.returncode != 0:
+            return cwd, "nogit", "", []
+        root = Path(top.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return cwd, "nogit", "", []
+
+    branch = "detached"
+    sha = ""
+    dirty: list[str] = []
+    try:
+        br = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if br.returncode == 0 and br.stdout.strip():
+            branch = br.stdout.strip()
+        sh = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if sh.returncode == 0:
+            sha = sh.stdout.strip()
+        st = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if st.returncode == 0:
+            dirty = [ln.strip() for ln in st.stdout.splitlines() if ln.strip()]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return root, branch, sha, dirty
+
+
+def _handoff_path(root: Path) -> Path:
+    return root / ".habstack" / "handoff.md"
+
+
+def _count_lb(text: str) -> tuple[int, int]:
+    lines = len(text.splitlines())
+    nbytes = len(text.encode("utf-8"))
+    return lines, nbytes
+
+
+def validate_text(text: str) -> tuple[bool, list[str]]:
+    errors: list[str] = []
+    lines, nbytes = _count_lb(text)
+    if lines > MAX_LINES or nbytes > MAX_BYTES:
+        errors.append(f"OVER {lines}L/{nbytes}B (cap {MAX_LINES}L/{MAX_BYTES}B)")
+    if not re.search(r"^goal:\s*\S+", text, re.MULTILINE):
+        errors.append("MISSING goal:")
+    if not re.search(r"^status:\s*\S+", text, re.MULTILINE):
+        errors.append("MISSING status:")
+    return (len(errors) == 0), errors
+
+
+def _archive_existing(path: Path) -> None:
+    if not path.is_file():
+        return
+    old = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not old:
+        return
+    arch_dir = path.parent / "archive"
+    arch_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    dest = arch_dir / f"{stamp}.md"
+    if dest.exists():
+        i = 1
+        while (arch_dir / f"{stamp}-{i}.md").exists():
+            i += 1
+        dest = arch_dir / f"{stamp}-{i}.md"
+    dest.write_text(old + "\n", encoding="utf-8")
+
+
+def _clean_line(text: str, limit: int = 110) -> str:
+    s = " ".join((text or "").replace("\r", " ").split())
+    if len(s) > limit:
+        return s[: limit - 3] + "..."
+    return s
+
+
+def _rel_path(raw: str, root: Path) -> str:
+    if not raw:
+        return ""
+    try:
+        p = Path(raw)
+        if p.is_absolute():
+            return str(p.relative_to(root))
+    except ValueError:
+        pass
+    return raw
+
+
+def _build_template(
+    goal: str,
+    branch_line: str,
+    status: str,
+    files: list[str],
+    decisions: list[str],
+    failing: list[str],
+    next_steps: list[str],
+    blockers: list[str],
+) -> str:
+    def render(f_list, d_list, fail_list, n_list, b_list) -> str:
+        out = [
+            "# Handoff",
+            f"goal: {_clean_line(goal, 110)}",
+            f"branch: {branch_line}",
+            f"status: {_clean_line(status, 110)}",
+        ]
+        if f_list:
+            out.append("## Files")
+            out.extend(f"- {_clean_line(x, 100)}" for x in f_list)
+        if d_list:
+            out.append("## Decisions")
+            out.extend(f"- {_clean_line(x, 100)}" for x in d_list)
+        if fail_list:
+            out.append("## Failing")
+            out.extend(f"- {_clean_line(x, 100)}" for x in fail_list)
+        if n_list:
+            out.append("## Next")
+            out.extend(f"{i+1}. {_clean_line(x, 100)}" for i, x in enumerate(n_list))
+        if b_list:
+            out.append("## Blockers")
+            out.extend(f"- {_clean_line(x, 100)}" for x in b_list)
+        return "\n".join(out) + "\n"
+
+    f_l, d_l, fail_l, n_l, b_l = list(files), list(decisions), list(failing), list(next_steps), list(blockers)
+    text = render(f_l, d_l, fail_l, n_l, b_l)
+    # Trim optional lists cleanly until within caps
+    while True:
+        ln, nb = _count_lb(text)
+        if ln <= MAX_LINES and nb <= MAX_BYTES:
+            break
+        if len(d_l) > 0:
+            d_l.pop()
+        elif len(f_l) > 3:
+            f_l.pop()
+        elif len(fail_l) > 1:
+            fail_l.pop()
+        elif len(n_l) > 1:
+            n_l.pop()
+        elif len(b_l) > 1:
+            b_l.pop()
+        elif len(f_l) > 0:
+            f_l.pop()
+        else:
+            # Hard fallback truncation
+            raw_lines = text.splitlines()[:MAX_LINES]
+            text = "\n".join(raw_lines) + "\n"
+            while len(text.encode("utf-8")) > MAX_BYTES:
+                text = text[:-20].rstrip() + "\n"
+            break
+        text = render(f_l, d_l, fail_l, n_l, b_l)
+    return text
+
+
+def extract_from_transcript(transcript_path: Path, root: Path, branch: str, sha: str, dirty: list[str]) -> str:
+    last_goal = ""
+    last_status = ""
+    touched: list[str] = []
+    last_fail = ""
+
+    if transcript_path.is_file():
+        records: list[dict] = []
+        with transcript_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    records.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+
+        idx = 0
+        n = len(records)
+        while idx < n:
+            rec = records[idx]
+            rtype = str(rec.get("type", ""))
+            if rtype == "USER_INPUT":
+                content = str(rec.get("content") or "")
+                m = _USER_REQ_RE.search(content)
+                body = m.group(1) if m else content
+                cleaned = _clean_line(body, 110)
+                if cleaned and cleaned.lower() not in {"[force]", "ok", "yes", "continue"}:
+                    last_goal = cleaned
+            elif rtype == "PLANNER_RESPONSE":
+                content = str(rec.get("content") or "").strip()
+                if content:
+                    first_nonempty = next((ln.strip() for ln in content.splitlines() if ln.strip()), "")
+                    if first_nonempty:
+                        last_status = _clean_line(first_nonempty, 110)
+                tcs = rec.get("tool_calls") or []
+                gens: list[dict] = []
+                j = idx + 1
+                while j < n and str(records[j].get("type", "")) == "GENERIC":
+                    gens.append(records[j])
+                    j += 1
+                for ti, tc in enumerate(tcs):
+                    if not isinstance(tc, dict):
+                        continue
+                    name = str(tc.get("name") or "")
+                    args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                    if name in {"edit_file", "write_file"} and args.get("Path"):
+                        rp = _rel_path(str(args["Path"]), root)
+                        if rp in touched:
+                            touched.remove(rp)
+                        touched.append(rp)
+                    gen = gens[ti] if ti < len(gens) else None
+                    if gen and (gen.get("status") == "ERROR" or (gen.get("exit_code") not in (None, 0))):
+                        cmd = str(args.get("CommandLine") or args.get("Path") or name)
+                        err = str(gen.get("error") or f"exit {gen.get('exit_code')}")
+                        last_fail = f"`{_clean_line(cmd, 45)}` -> {_clean_line(err, 50)}"
+                idx = j
+                continue
+            idx += 1
+
+    branch_line = f"{branch}@{sha} (dirty:{len(dirty)})" if branch != "nogit" else "nogit"
+    goal = last_goal or "resume task"
+    status = last_status or (f"RED {len(dirty)} dirty" if last_fail else f"YELLOW {len(dirty)} dirty")
+    files = list(reversed(touched[-6:]))
+    if not files and dirty:
+        files = [d.split(None, 1)[-1] for d in dirty[:6]]
+    failing = [last_fail] if last_fail else []
+    next_steps = ["verify state via h-brief", "continue from goal"]
+    if failing:
+        next_steps = ["fix failing check above", "re-verify"]
+    return _build_template(goal, branch_line, status, files, [], failing, next_steps, [])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Compact overwrite-only .habstack/handoff.md tool.")
+    parser.add_argument("--cwd", type=Path, default=Path.cwd())
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--show", action="store_true")
+    group.add_argument("--validate", nargs="?", const="__DEFAULT__", metavar="PATH")
+    group.add_argument("--write", action="store_true")
+    group.add_argument("--from-transcript", type=Path, metavar="JSONL")
+    parser.add_argument("--file", type=Path, help="Input markdown file for --write.")
+    parser.add_argument("--goal", type=str)
+    parser.add_argument("--status", type=str)
+    parser.add_argument("--files", nargs="*", default=[])
+    parser.add_argument("--decisions", nargs="*", default=[])
+    parser.add_argument("--failing", nargs="*", default=[])
+    parser.add_argument("--next", dest="next_steps", nargs="*", default=[])
+    parser.add_argument("--blockers", nargs="*", default=[])
+    args = parser.parse_args()
+
+    root, branch, sha, dirty = _git_info(args.cwd.resolve())
+    hpath = _handoff_path(root)
+
+    if args.show:
+        if not hpath.is_file():
+            print("no handoff")
+            return 0
+        print(hpath.read_text(encoding="utf-8"), end="")
+        return 0
+
+    if args.validate is not None:
+        target = hpath if args.validate == "__DEFAULT__" else Path(args.validate)
+        if not target.is_file():
+            print(f"MISSING {target}")
+            return 1
+        text = target.read_text(encoding="utf-8", errors="replace")
+        ok, errs = validate_text(text)
+        lines, nbytes = _count_lb(text)
+        if ok:
+            print(f"OK {lines}L/{nbytes}B")
+            return 0
+        print("; ".join(errs))
+        return 1
+
+    if args.from_transcript:
+        text = extract_from_transcript(args.from_transcript, root, branch, sha, dirty)
+        _archive_existing(hpath)
+        hpath.parent.mkdir(parents=True, exist_ok=True)
+        hpath.write_text(text, encoding="utf-8")
+        lines, nbytes = _count_lb(text)
+        print(f"handoff extracted {lines}L/{nbytes}B")
+        return 0
+
+    if args.write:
+        if args.file:
+            text = args.file.read_text(encoding="utf-8")
+        elif args.goal or args.status:
+            branch_line = f"{branch}@{sha} (dirty:{len(dirty)})" if branch != "nogit" else "nogit"
+            text = _build_template(
+                goal=args.goal or "",
+                branch_line=branch_line,
+                status=args.status or "",
+                files=args.files,
+                decisions=args.decisions,
+                failing=args.failing,
+                next_steps=args.next_steps,
+                blockers=args.blockers,
+            )
+        else:
+            text = sys.stdin.read()
+
+        if text and not text.endswith("\n"):
+            text += "\n"
+        ok, errs = validate_text(text)
+        if not ok:
+            print("REJECT " + "; ".join(errs), file=sys.stderr)
+            return 1
+        _archive_existing(hpath)
+        hpath.parent.mkdir(parents=True, exist_ok=True)
+        hpath.write_text(text, encoding="utf-8")
+        lines, nbytes = _count_lb(text)
+        print(f"handoff ok {lines}L/{nbytes}B")
+        return 0
+
+    # Default: --show
+    if not hpath.is_file():
+        print("no handoff")
+    else:
+        print(hpath.read_text(encoding="utf-8"), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

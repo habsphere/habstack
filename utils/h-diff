@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""h-diff: Compact git diff excluding lockfiles and generated noise."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+
+UTILS_DIR = Path(__file__).resolve().parent
+EXCLUDES = [
+    ":(exclude)*package-lock.json",
+    ":(exclude)*yarn.lock",
+    ":(exclude)*pnpm-lock.yaml",
+    ":(exclude)*Cargo.lock",
+    ":(exclude)*poetry.lock",
+    ":(exclude)*uv.lock",
+    ":(exclude)*.min.js",
+    ":(exclude)*.map",
+    ":(exclude)*.svg",
+]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Compact git diff without lockfile/generated noise.")
+    parser.add_argument("--max-bytes", type=int, default=4096)
+    parser.add_argument("--max-lines", type=int, default=120)
+    args, diff_args = parser.parse_known_args()
+
+    has_pathspec = "--" in diff_args
+    suffix = ([] if has_pathspec else ["--", *EXCLUDES])
+
+    stat = subprocess.run(
+        ["git", "diff", "--stat", *diff_args, *suffix],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    if stat.returncode != 0:
+        sys.stderr.write(stat.stderr)
+        return stat.returncode
+
+    body = subprocess.run(
+        ["git", "diff", "-U1", *diff_args, *suffix],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    merged = (stat.stdout or "") + (("\n" + body.stdout) if body.stdout else "")
+    if not merged.strip():
+        print("no diff")
+        return 0
+
+    # Reuse h-trim logic directly via subprocess to keep scripts standalone
+    trimmed = subprocess.run(
+        [sys.executable, str(UTILS_DIR / "h-trim"), "--max-bytes", str(args.max_bytes), "--max-lines", str(args.max_lines)],
+        input=merged,
+        capture_output=True,
+        text=True,
+    )
+    sys.stdout.write(trimmed.stdout)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

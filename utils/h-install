@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""h-install: Non-destructive single-project enabler for the habstack agy plugin."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PLUGIN_SRC = REPO_ROOT / "hooks" / "agy" / "plugin"
+
+
+def _link(src: Path, dest: Path, dry_run: bool) -> None:
+    if dest.is_symlink() and dest.resolve() == src.resolve():
+        print(f"ok {dest} -> {src}")
+        return
+    if dest.exists() or dest.is_symlink():
+        if dest.is_symlink():
+            print(f"update {dest} -> {src}")
+            if not dry_run:
+                dest.unlink()
+                dest.symlink_to(src)
+        else:
+            print(f"skip {dest} (exists, not symlink)", file=sys.stderr)
+        return
+    print(f"link {dest} -> {src}")
+    if not dry_run:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.symlink_to(src)
+
+
+def _unlink_if_habstack(dest: Path, expected_target_prefix: Path, dry_run: bool) -> None:
+    if not dest.is_symlink():
+        return
+    try:
+        resolved = dest.resolve()
+        resolved.relative_to(expected_target_prefix.resolve())
+    except ValueError:
+        return
+    print(f"unlink {dest}")
+    if not dry_run:
+        dest.unlink()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Enable or disable habstack agy plugin for one project.")
+    parser.add_argument("path", nargs="?", type=Path, default=Path("."), help="Target project directory (default: .).")
+    parser.add_argument("--uninstall", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    proj = args.path.resolve()
+    dest = proj / ".agents" / "plugins" / "habstack"
+    if args.uninstall:
+        _unlink_if_habstack(dest, REPO_ROOT, args.dry_run)
+        return 0
+    _link(PLUGIN_SRC, dest, args.dry_run)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
