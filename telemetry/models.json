@@ -1,0 +1,162 @@
+{
+  "schema_version": 1,
+  "defaults": {
+    "tier_mult": 2.5,
+    "out_mult": 5.0,
+    "cr_mult": 0.1,
+    "cw_mult": 1.0,
+    "cold_switch_rate": 0.8,
+    "warm_delta_tokens": 3500
+  },
+  "harnesses": {
+    "agy": {
+      "tiers": {
+        "fast": {
+          "id": "gemini-helium-medium",
+          "pricing": {
+            "input": 1.5,
+            "cache_write": 1.5,
+            "cache_read": 0.075,
+            "output": 7.5
+          }
+        },
+        "balanced": {
+          "id": "gemini-4-neon-medium",
+          "pricing": {
+            "input": 3.0,
+            "cache_write": 3.0,
+            "cache_read": 0.15,
+            "output": 15.0
+          }
+        },
+        "frontier": {
+          "id": "gemini-4-neon-high",
+          "pricing": {
+            "input": 3.0,
+            "cache_write": 3.0,
+            "cache_read": 0.15,
+            "output": 15.0
+          }
+        }
+      },
+      "split": {
+        "supported": true,
+        "planner_tier": "frontier",
+        "executor_tier": "fast",
+        "cold_switch_prior": 0.85
+      }
+    },
+    "claude": {
+      "tiers": {
+        "fast": {
+          "id": "haiku-tier",
+          "ratios": {
+            "tier_mult": 1.0,
+            "out_mult": 5.0,
+            "cr_mult": 0.1,
+            "cw_mult": 1.25
+          }
+        },
+        "balanced": {
+          "id": "sonnet-tier",
+          "ratios": {
+            "tier_mult": 3.0
+          }
+        },
+        "frontier": {
+          "id": "opus-tier",
+          "ratios": {
+            "tier_mult": 15.0
+          }
+        }
+      },
+      "split": {
+        "supported": true,
+        "planner_tier": "frontier",
+        "executor_tier": "fast",
+        "cold_switch_prior": 0.8
+      }
+    },
+    "codex": {
+      "tiers": {
+        "fast": {
+          "id": "mini-tier",
+          "ratios": {
+            "tier_mult": 1.0,
+            "out_mult": 4.0,
+            "cr_mult": 0.1,
+            "cw_mult": 1.0
+          }
+        },
+        "balanced": {
+          "id": "standard-tier",
+          "ratios": {
+            "tier_mult": 3.0
+          }
+        },
+        "frontier": {
+          "id": "reasoning-tier",
+          "ratios": {
+            "tier_mult": 6.0
+          }
+        }
+      },
+      "split": {
+        "supported": false,
+        "planner_tier": "frontier",
+        "executor_tier": "fast",
+        "cold_switch_prior": 0.8
+      }
+    },
+    "minimax": {
+      "tiers": {
+        "fast": {
+          "id": "fast-tier",
+          "ratios": {
+            "tier_mult": 1.0,
+            "out_mult": 4.0,
+            "cr_mult": 0.1,
+            "cw_mult": 1.0
+          }
+        },
+        "balanced": {
+          "id": "balanced-tier",
+          "ratios": {
+            "tier_mult": 2.0
+          }
+        },
+        "frontier": {
+          "id": "frontier-tier",
+          "ratios": {
+            "tier_mult": 3.0
+          }
+        }
+      },
+      "split": {
+        "supported": false,
+        "planner_tier": "frontier",
+        "executor_tier": "fast",
+        "cold_switch_prior": 0.8
+      }
+    },
+    "generic": {
+      "tiers": {
+        "fast": {
+          "id": "fast-executor"
+        },
+        "balanced": {
+          "id": "balanced-solo"
+        },
+        "frontier": {
+          "id": "frontier-planner"
+        }
+      },
+      "split": {
+        "supported": true,
+        "planner_tier": "frontier",
+        "executor_tier": "fast",
+        "cold_switch_prior": 0.8
+      }
+    }
+  }
+}
