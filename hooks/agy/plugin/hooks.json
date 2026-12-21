@@ -17,6 +17,18 @@
         "type": "command",
         "command": "python3 ./run_hook.py drift_guard",
         "timeout": 5
+      },
+      {
+        "type": "command",
+        "command": "python3 ./run_hook.py usage_meter",
+        "timeout": 10
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./run_hook.py usage_meter",
+        "timeout": 10
       }
     ],
     "PreToolUse": [

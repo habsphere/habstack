@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""h-usage: Report last-prompt EWU and current agy 5h/weekly quota usage."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from telemetry.usage import (
+    compute_bucket_delta,
+    fetch_agy_usage,
+    format_ewu,
+    format_usage_line,
+    inspect_prompt_transcript,
+    select_bucket_pair,
+)
+
+DEFAULT_AGY_DIR = Path.home() / ".gemini" / "antigravity-cli"
+
+
+def _find_latest_transcript(agy_dir: Path) -> Path | None:
+    brain = agy_dir / "brain"
+    if not brain.is_dir():
+        return None
+    best: tuple[float, Path] | None = None
+    for sdir in brain.iterdir():
+        if not sdir.is_dir():
+            continue
+        for name in ("transcript_full.jsonl", "transcript.jsonl"):
+            p = sdir / ".system_generated" / "logs" / name
+            if p.is_file():
+                mt = p.stat().st_mtime
+                if best is None or mt > best[0]:
+                    best = (mt, p)
+                break
+    return best[1] if best else None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Show last-prompt EWU and agy 5h/weekly quota.")
+    parser.add_argument("--agy-dir", type=Path, default=DEFAULT_AGY_DIR)
+    parser.add_argument("--transcript", type=Path, default=None)
+    parser.add_argument("--ewu-only", action="store_true", help="Skip `agy usage --json` call.")
+    parser.add_argument("--timeout", type=float, default=6.0)
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    args = parser.parse_args()
+
+    tpath = args.transcript or _find_latest_transcript(args.agy_dir)
+    info = inspect_prompt_transcript(tpath) if (tpath and tpath.is_file()) else inspect_prompt_transcript(None)
+    quota = None if args.ewu_only else fetch_agy_usage(timeout=args.timeout)
+
+    b5, bwk, prefix = select_bucket_pair(None, quota, info["prompt_models"])
+    d5 = compute_bucket_delta(None, quota.get(b5)) if quota else None
+    dw = compute_bucket_delta(None, quota.get(bwk)) if quota else None
+    summary = format_usage_line(info, d5, dw, bucket_prefix=prefix)
+
+    if args.as_json:
+        payload = {
+            "summary": summary,
+            "transcript": str(tpath) if tpath else None,
+            "prompt": {
+                "ewu": info["prompt_ewu"],
+                "calls": info["prompt_calls"],
+                "input_tokens": info["prompt_input_tokens"],
+                "cache_read_tokens": info["prompt_cache_read_tokens"],
+                "output_tokens": info["prompt_output_tokens"],
+                "models": info["prompt_models"],
+                "last_context_tokens": info["last_context_tokens"],
+            },
+            "session": {
+                "ewu": info["session_ewu"],
+                "calls": info["session_calls"],
+            },
+            "quota": quota,
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if tpath is None or not tpath.is_file():
+        if d5 is not None:
+            print(f"{prefix}5h {d5['remaining_pct']:.1f}% left" + (f" | wk {dw['remaining_pct']:.1f}% left" if dw else ""))
+        else:
+            print("no active transcript")
+        return 0
+
+    print(summary)
+    sc = int(info["session_calls"])
+    sw = "call" if sc == 1 else "calls"
+    print(f"session: EWU {format_ewu(float(info['session_ewu']))} ({sc} {sw})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""h-statusline: Zero-RPC agy CLI statusLine command showing model, EWU, and quota."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from hooks.agy.common import state_path
+from telemetry.usage import (
+    compute_bucket_delta,
+    format_ewu,
+    format_reset_countdown,
+    format_usage_line,
+    inspect_prompt_transcript,
+    select_bucket_pair,
+)
+
+DEFAULT_AGY_DIR = Path.home() / ".gemini" / "antigravity-cli"
+
+
+def _find_latest_transcript(agy_dir: Path) -> Path | None:
+    brain = agy_dir / "brain"
+    if not brain.is_dir():
+        return None
+    best: tuple[float, Path] | None = None
+    for sdir in brain.iterdir():
+        if not sdir.is_dir():
+            continue
+        for name in ("transcript_full.jsonl", "transcript.jsonl"):
+            p = sdir / ".system_generated" / "logs" / name
+            if p.is_file():
+                try:
+                    mt = p.stat().st_mtime
+                except OSError:
+                    continue
+                if best is None or mt > best[0]:
+                    best = (mt, p)
+                break
+    return best[1] if best else None
+
+
+def _resolve_transcript(tp_raw: object, agy_dir: Path, cid: str) -> Path | None:
+    if tp_raw:
+        p = Path(str(tp_raw))
+        if p.name == "transcript.jsonl":
+            full = p.with_name("transcript_full.jsonl")
+            if full.is_file():
+                return full
+        if p.is_file():
+            return p
+    if cid:
+        logs = agy_dir / "brain" / cid / ".system_generated" / "logs"
+        for name in ("transcript_full.jsonl", "transcript.jsonl"):
+            p = logs / name
+            if p.is_file():
+                return p
+    if not tp_raw and not cid:
+        return _find_latest_transcript(agy_dir)
+    return None
+
+
+def _resolve_state_file(
+    tp_raw: object,
+    tpath: Path | None,
+    agy_dir: Path,
+    cid: str,
+    state_file: Path | None,
+) -> Path | None:
+    if state_file is not None and state_file.is_file():
+        return state_file
+
+    candidates: list[Path] = []
+    if tp_raw:
+        p = Path(str(tp_raw))
+        if len(p.parents) >= 3 and p.parent.name == "logs" and p.parents[1].name == ".system_generated":
+            candidates.append(p.parents[2] / "scratch" / ".habstack_hook_state.json")
+    if cid:
+        candidates.append(agy_dir / "brain" / cid / "scratch" / ".habstack_hook_state.json")
+        candidates.append(state_path(None, cid))
+    if not tp_raw and not cid and tpath is not None:
+        if (
+            len(tpath.parents) >= 3
+            and tpath.parent.name == "logs"
+            and tpath.parents[1].name == ".system_generated"
+        ):
+            candidates.append(tpath.parents[2] / "scratch" / ".habstack_hook_state.json")
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _load_usage_meter_state(sp: Path | None) -> dict:
+    if sp is None or not sp.is_file():
+        return {}
+    try:
+        data = json.loads(sp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    um = data.get("usage_meter")
+    return um if isinstance(um, dict) else {}
+
+
+def _strip_usage_prefix(line: str) -> str:
+    text = line.strip()
+    if text.startswith("usage: "):
+        return text[7:]
+    return text
+
+
+def format_statusline(
+    payload: dict,
+    agy_dir: Path = DEFAULT_AGY_DIR,
+    state_file: Path | None = None,
+    now_ts: float | None = None,
+) -> str:
+    """Render a single-line status bar string from agy statusLine stdin JSON."""
+    if not isinstance(payload, dict):
+        payload = {}
+
+    cid = str(payload.get("conversation_id") or payload.get("session_id") or "").strip()
+    tp_raw = payload.get("transcript_path") or payload.get("transcriptPath")
+
+    model_name = ""
+    model_obj = payload.get("model")
+    if isinstance(model_obj, dict):
+        model_name = str(model_obj.get("display_name") or model_obj.get("id") or "").strip()
+        effort = str(model_obj.get("effort") or "").strip()
+        if effort and model_name and effort.lower() not in model_name.lower():
+            model_name = f"{model_name} ({effort})"
+
+    used_pct = None
+    ctx_obj = payload.get("context_window")
+    if isinstance(ctx_obj, dict) and ctx_obj.get("used_percentage") is not None:
+        try:
+            used_pct = float(ctx_obj["used_percentage"])
+        except (TypeError, ValueError):
+            used_pct = None
+
+    tpath = _resolve_transcript(tp_raw, agy_dir, cid)
+    sp = _resolve_state_file(tp_raw, tpath, agy_dir, cid, state_file)
+    um = _load_usage_meter_state(sp)
+
+    usage_body = ""
+    last_prompt_info = um.get("last_prompt_info")
+    last_after_quota = um.get("last_after_quota")
+    last_line = um.get("last_line")
+    if isinstance(last_prompt_info, dict) and isinstance(last_after_quota, dict) and last_after_quota:
+        before_q = um.get("last_before_quota") if isinstance(um.get("last_before_quota"), dict) else {}
+        models = last_prompt_info.get("prompt_models") or []
+        b5, bwk, auto_prefix = select_bucket_pair(before_q or None, last_after_quota, models)
+        stored_prefix = um.get("last_bucket_prefix")
+        prefix = stored_prefix if isinstance(stored_prefix, str) else auto_prefix
+        d5 = compute_bucket_delta(before_q.get(b5), last_after_quota.get(b5))
+        dw = compute_bucket_delta(before_q.get(bwk), last_after_quota.get(bwk))
+        pending = not bool(um.get("last_settled", True))
+        usage_body = _strip_usage_prefix(
+            format_usage_line(last_prompt_info, d5, dw, bucket_prefix=prefix, pending=pending, now_ts=now_ts)
+        )
+    elif isinstance(last_line, str) and last_line.strip():
+        usage_body = _strip_usage_prefix(last_line)
+    elif isinstance(um.get("before_quota"), dict) and um["before_quota"]:
+        quota = um["before_quota"]
+        since_step = um.get("start_step")
+        info = inspect_prompt_transcript(tpath, since_step=since_step) if tpath else inspect_prompt_transcript(None)
+        b5, bwk, prefix = select_bucket_pair(None, quota, info["prompt_models"])
+        d5 = compute_bucket_delta(None, quota.get(b5))
+        dw = compute_bucket_delta(None, quota.get(bwk))
+        if info["prompt_calls"] > 0:
+            usage_body = _strip_usage_prefix(
+                format_usage_line(info, d5, dw, bucket_prefix=prefix, now_ts=now_ts)
+            )
+        else:
+            qparts: list[str] = []
+            if d5 is not None:
+                cd = format_reset_countdown(d5.get("reset_time"), now_ts=now_ts)
+                reset_suffix = f" (resets {cd})" if cd else ""
+                qparts.append(f"{prefix}5h {d5['remaining_pct']:.1f}% left{reset_suffix}")
+            if dw is not None:
+                qparts.append(f"wk {dw['remaining_pct']:.1f}% left")
+            usage_body = " | ".join(qparts)
+    elif tpath is not None and tpath.is_file():
+        info = inspect_prompt_transcript(tpath)
+        if info["prompt_calls"] > 0:
+            calls = int(info["prompt_calls"])
+            call_word = "call" if calls == 1 else "calls"
+            ctx_k = int(info["last_context_tokens"]) // 1000
+            usage_body = f"EWU {format_ewu(float(info['prompt_ewu']))} ({calls} {call_word}, ctx {ctx_k}k)"
+
+    if not usage_body and used_pct is not None:
+        usage_body = f"ctx {used_pct:.0f}%"
+
+    parts = [p for p in (model_name, usage_body) if p]
+    return " | ".join(parts)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Render agy CLI statusLine from hook state.")
+    parser.add_argument("--agy-dir", type=Path, default=DEFAULT_AGY_DIR)
+    parser.add_argument("--state", type=Path, default=None)
+    args = parser.parse_args()
+
+    payload: dict = {}
+    if not sys.stdin.isatty():
+        raw = sys.stdin.read()
+        if raw.strip():
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except json.JSONDecodeError:
+                payload = {}
+
+    line = format_statusline(payload, agy_dir=args.agy_dir, state_file=args.state)
+    if line:
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
