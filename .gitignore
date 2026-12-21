@@ -1,0 +1,9 @@
+telemetry/ledger.sqlite
+telemetry/ledger.sqlite-wal
+telemetry/ledger.sqlite-shm
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.habstack/
+.agents/
+handoff.md
