@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""h-test: Run tests and emit only failing tracebacks plus a 1-line status summary."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_UNITTEST_RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\s+[\d.]+s", re.M)
+_UNITTEST_FAIL_RE = re.compile(r"(?:failures=(\d+)|errors=(\d+))")
+_UNITTEST_SKIP_RE = re.compile(r"skipped=(\d+)")
+_PYTEST_SUMMARY_RE = re.compile(r"=+\s+(.+?)\s+in\s+[\d.]+s\s*=+")
+_PYTEST_COUNT_RE = re.compile(r"(\d+)\s+(passed|failed|error|errors|skipped|xfailed)")
+_CARGO_RESULT_RE = re.compile(
+    r"test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored"
+)
+_JEST_TESTS_RE = re.compile(r"Tests:\s+(.+)$", re.M)
+_JEST_COUNT_RE = re.compile(r"(\d+)\s+(passed|failed|skipped|todo)")
+_GO_FAIL_RE = re.compile(r"^(?:--- FAIL:|FAIL\s+)", re.M)
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text or "")
+
+
+def _detect_command(cwd: Path) -> list[str] | None:
+    if (cwd / "pytest.ini").exists():
+        return [sys.executable, "-m", "pytest", "-q"]
+    pyproject = cwd / "pyproject.toml"
+    if pyproject.exists():
+        body = pyproject.read_text(encoding="utf-8", errors="ignore")
+        if "[tool.pytest" in body or "pytest" in body:
+            return [sys.executable, "-m", "pytest", "-q"]
+    if (cwd / "Cargo.toml").exists():
+        return ["cargo", "test"]
+    if (cwd / "go.mod").exists():
+        return ["go", "test", "./..."]
+    if (cwd / "package.json").exists():
+        return ["npm", "test"]
+    if (cwd / "tests").is_dir():
+        return [sys.executable, "-m", "unittest", "discover", "-s", "tests"]
+    return None
+
+
+def _summarize_counts(raw: str, returncode: int) -> tuple[str, str]:
+    """Return (status, detail) where status is GREEN or RED."""
+    passed = 0
+    failed = 0
+    skipped = 0
+
+    m_uni = _UNITTEST_RAN_RE.search(raw)
+    if m_uni:
+        total = int(m_uni.group(1))
+        fails = sum(int(x) for g in _UNITTEST_FAIL_RE.findall(raw) for x in g if x)
+        skips = sum(int(x) for x in _UNITTEST_SKIP_RE.findall(raw))
+        passed = max(0, total - fails - skips)
+        failed = fails
+        skipped = skips
+        parts = [f"{passed} passed"]
+        if failed:
+            parts.append(f"{failed} failed")
+        if skipped:
+            parts.append(f"{skipped} skipped")
+        status = "GREEN" if (returncode == 0 and failed == 0) else "RED"
+        return status, ", ".join(parts)
+
+    m_py = _PYTEST_SUMMARY_RE.findall(raw)
+    if m_py:
+        summary_line = m_py[-1]
+        for n_str, kind in _PYTEST_COUNT_RE.findall(summary_line):
+            n = int(n_str)
+            if kind == "passed":
+                passed += n
+            elif kind in {"failed", "error", "errors"}:
+                failed += n
+            elif kind == "skipped":
+                skipped += n
+        parts = [f"{passed} passed"]
+        if failed:
+            parts.append(f"{failed} failed")
+        if skipped:
+            parts.append(f"{skipped} skipped")
+        status = "GREEN" if (returncode == 0 and failed == 0) else "RED"
+        return status, ", ".join(parts)
+
+    cargo_matches = _CARGO_RESULT_RE.findall(raw)
+    if cargo_matches:
+        for _, p_s, f_s, s_s in cargo_matches:
+            passed += int(p_s)
+            failed += int(f_s)
+            skipped += int(s_s)
+        parts = [f"{passed} passed"]
+        if failed:
+            parts.append(f"{failed} failed")
+        if skipped:
+            parts.append(f"{skipped} ignored")
+        status = "GREEN" if (returncode == 0 and failed == 0) else "RED"
+        return status, ", ".join(parts)
+
+    m_jest = _JEST_TESTS_RE.findall(raw)
+    if m_jest:
+        for n_str, kind in _JEST_COUNT_RE.findall(m_jest[-1]):
+            n = int(n_str)
+            if kind == "passed":
+                passed += n
+            elif kind == "failed":
+                failed += n
+            elif kind == "skipped":
+                skipped += n
+        parts = [f"{passed} passed"]
+        if failed:
+            parts.append(f"{failed} failed")
+        if skipped:
+            parts.append(f"{skipped} skipped")
+        status = "GREEN" if (returncode == 0 and failed == 0) else "RED"
+        return status, ", ".join(parts)
+
+    if returncode == 0:
+        return "GREEN", "exit 0"
+    return "RED", f"exit {returncode}"
+
+
+def _extract_failures(raw: str, max_lines: int, max_bytes: int) -> str:
+    """Keep only failure blocks/tracebacks from test output."""
+    lines = raw.splitlines()
+    blocks: list[str] = []
+
+    # unittest ERROR:/FAIL: blocks separated by === or trailing Ran line
+    in_uni_block = False
+    for idx, ln in enumerate(lines):
+        if ln.startswith(("ERROR: ", "FAIL: ")):
+            in_uni_block = True
+            blocks.append(ln)
+        elif in_uni_block:
+            if ln.startswith("======================================================================"):
+                in_uni_block = False
+            elif ln.startswith("----------------------------------------------------------------------") and idx + 1 < len(lines) and lines[idx + 1].startswith("Ran "):
+                in_uni_block = False
+            elif ln.startswith("Ran ") and " test" in ln:
+                in_uni_block = False
+            else:
+                blocks.append(ln)
+
+    # pytest FAILURES / ERRORS sections
+    if not blocks:
+        capture = False
+        for ln in lines:
+            if re.match(r"^=+\s+(FAILURES|ERRORS)\s+=+", ln):
+                capture = True
+                blocks.append(ln)
+            elif capture:
+                if re.match(r"^=+\s+short test summary info\s+=+", ln):
+                    blocks.append(ln)
+                elif re.match(r"^=+\s+\d+\s+.+?\s+in\s+[\d.]+s\s+=+", ln):
+                    capture = False
+                else:
+                    blocks.append(ln)
+
+    # cargo failures section
+    if not blocks:
+        capture = False
+        for ln in lines:
+            if ln.strip() == "failures:":
+                capture = True
+                blocks.append(ln)
+            elif capture:
+                if ln.startswith("test result:"):
+                    capture = False
+                else:
+                    blocks.append(ln)
+
+    # go / jest / generic fallback: keep FAIL/error lines with small tail
+    if not blocks:
+        if _GO_FAIL_RE.search(raw):
+            keep = False
+            for ln in lines:
+                if ln.startswith(("--- FAIL:", "FAIL\t", "FAIL ")):
+                    keep = True
+                    blocks.append(ln)
+                elif keep and (ln.startswith(("--- PASS:", "=== RUN")) or not ln.strip()):
+                    keep = False
+                elif keep:
+                    blocks.append(ln)
+        else:
+            blocks = lines[-max_lines:]
+
+    # Trim trailing blank lines
+    while blocks and not blocks[-1].strip():
+        blocks.pop()
+
+    if len(blocks) > max_lines:
+        cut = len(blocks) - max_lines
+        blocks = blocks[:max_lines] + [f"... [{cut} failure lines cut]"]
+
+    out = "\n".join(blocks)
+    encoded = out.encode("utf-8")
+    if len(encoded) > max_bytes:
+        out = encoded[: max(0, max_bytes - 32)].decode("utf-8", errors="ignore").rstrip() + "\n... [truncated]"
+    return out
+
+
+def format_test_output(raw: str, returncode: int, max_lines: int = 80, max_bytes: int = 4096) -> str:
+    clean = _strip_ansi(raw)
+    status, detail = _summarize_counts(clean, returncode)
+    header = f"{status} ({detail})"
+    if status == "GREEN":
+        return header + "\n"
+    failures = _extract_failures(clean, max_lines=max_lines, max_bytes=max_bytes)
+    if not failures:
+        return header + "\n"
+    return f"{header}\n{failures}\n"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run tests and emit only failures + 1-line summary.")
+    parser.add_argument("--max-lines", type=int, default=80)
+    parser.add_argument("--max-bytes", type=int, default=4096)
+    parser.add_argument("cmd", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+
+    cmd = list(args.cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        detected = _detect_command(Path.cwd())
+        if not detected:
+            sys.stderr.write("RED (no test runner detected)\n")
+            return 2
+        cmd = detected
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    merged = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+    sys.stdout.write(format_test_output(merged, proc.returncode, args.max_lines, args.max_bytes))
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
