@@ -41,6 +41,16 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./run_hook.py cmd_rewrite",
+            "timeout": 5
+          }
+        ]
       }
     ]
   }

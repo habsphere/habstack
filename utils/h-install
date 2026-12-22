@@ -44,11 +44,21 @@ def _unlink_if_habstack(dest: Path, expected_target_prefix: Path, dry_run: bool)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Enable or disable habstack agy plugin for one project.")
+    parser = argparse.ArgumentParser(description="Enable or disable habstack plugin/hooks for one project.")
     parser.add_argument("path", nargs="?", type=Path, default=Path("."), help="Target project directory (default: .).")
+    parser.add_argument("--harness", choices=("agy", "claude", "mcode"), default="agy")
     parser.add_argument("--uninstall", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+
+    if args.harness == "claude":
+        snippet = REPO_ROOT / "hooks" / "claude" / "settings_snippet.json"
+        print(f"claude: merge {snippet} into .claude/settings.json (replacing /path/to/habstack with {REPO_ROOT})")
+        return 0
+    if args.harness == "mcode":
+        hook = REPO_ROOT / "hooks" / "mcode" / "pre_tool_use.py"
+        print(f"mcode: register PreToolUse hook command `python3 {hook}` in your mcode config")
+        return 0
 
     proj = args.path.resolve()
     dest = proj / ".agents" / "plugins" / "habstack"

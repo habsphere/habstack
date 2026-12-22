@@ -1,0 +1,7 @@
+{
+  "id": "t04-refactor-split-parse",
+  "kind": "refactor",
+  "prompt": "Refactor durations.py to extract a single pure parse_duration(text: str) -> int helper returning seconds (supporting s, m, h suffixes, raising ValueError on invalid input) and reuse it in both timeout_seconds() and retry_delay_seconds(). Verify with Python.",
+  "grader": "grade.py",
+  "timeout_s": 120
+}

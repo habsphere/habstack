@@ -29,7 +29,12 @@ def handle(payload: dict, now_ts: float | None = None) -> dict:
     req_model = str(payload.get("modelName") or "").strip()
     last_model = str(info["last_model"] or "").strip()
     model_changed = bool(req_model and req_model != "auto" and last_model and req_model != last_model)
-    cache_cold = idle_sec >= ttl_sec
+    is_auto_wakeup = (
+        info.get("last_record_type") in ("SYSTEM_MESSAGE", "GENERIC")
+        and int(info.get("last_seq") or 0) > int(info.get("last_user_seq") or 0)
+        and int(info.get("last_seq") or 0) > int(info.get("last_planner_seq") or 0)
+    )
+    cache_cold = (idle_sec >= ttl_sec) and not is_auto_wakeup
 
     if not (cache_cold or model_changed):
         return {}

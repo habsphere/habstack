@@ -1,0 +1,7 @@
+{
+  "id": "t02-debug-regex-escape",
+  "kind": "debug",
+  "prompt": "Fix filter_logs in logfilter.py so tag matches literally even when it contains regex metacharacters like brackets, dots, or plus signs, and remains case-insensitive. Verify with Python.",
+  "grader": "grade.py",
+  "timeout_s": 120
+}

@@ -1,0 +1,7 @@
+{
+  "id": "t05-multifile-noisy-tests",
+  "kind": "debug",
+  "prompt": "Run python3 -m unittest discover -s tests -v to see the failures in this repository, fix both bugs in src/ without modifying tests/, and re-run python3 -m unittest discover -s tests -v until it passes.",
+  "grader": "grade.py",
+  "timeout_s": 180
+}

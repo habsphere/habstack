@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""h-digest-logs: Compress transcripts into tiny (intent -> tools -> retries/outcome) timelines."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from telemetry.parsers.agy_log import DEFAULT_AGY_DIR, summarize_tool_call
+
+_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+_EXIT_CODE_RE = re.compile(r"Command exited with code\s+(\d+)")
+_ERROR_TEXT_RE = re.compile(r"\b(Traceback \(most recent call last\)|ERROR:|FAIL:|Command exited with code [1-9])")
+
+
+def _clean_intent(text: str, max_chars: int = 72) -> str:
+    m = _USER_REQ_RE.search(text or "")
+    raw = m.group(1) if m else (text or "")
+    single = " ".join(raw.split())
+    if len(single) <= max_chars:
+        return single
+    return single[: max_chars - 3].rstrip() + "..."
+
+
+def _compress_sequence(seq: list[str], max_items: int = 8) -> str:
+    if not seq:
+        return "-"
+    # Collapse adjacent duplicates: read_file -> read_file -> read_file => read_file x3
+    runs: list[str] = []
+    prev = seq[0]
+    count = 1
+    for item in seq[1:]:
+        if item == prev:
+            count += 1
+        else:
+            runs.append(f"{prev} x{count}" if count > 1 else prev)
+            prev = item
+            count = 1
+    runs.append(f"{prev} x{count}" if count > 1 else prev)
+    if len(runs) > max_items:
+        return " -> ".join(runs[:max_items]) + f" (+{len(runs) - max_items})"
+    return " -> ".join(runs)
+
+
+def digest_transcript(path: Path) -> dict:
+    """Parse one agy transcript JSONL file into a compact timeline dict."""
+    conv_id = path.parent.parent.parent.name if path.parent.name == "logs" else path.stem
+    intent = ""
+    tools: list[str] = []
+    tool_counts: Counter[str] = Counter()
+    errors = 0
+    retries = 0
+    last_tool_key = ""
+    turns = 0
+    peak_ctx = 0
+    status = "ok"
+
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        ev_type = ev.get("type", "")
+        source = ev.get("source", "")
+
+        if not intent and (ev_type == "USER_INPUT" or source == "user"):
+            content = str(ev.get("content", ""))
+            if content.strip():
+                intent = _clean_intent(content)
+
+        if ev_type == "TOOL_CALL" or ev.get("tool_name"):
+            name = str(ev.get("tool_name") or ev.get("name") or "tool")
+            args = ev.get("args") or ev.get("arguments") or {}
+            key = summarize_tool_call(name, args if isinstance(args, dict) else {})
+            tools.append(key)
+            tool_counts[key] += 1
+            if key == last_tool_key:
+                retries += 1
+            last_tool_key = key
+
+        tc_list = ev.get("tool_calls")
+        if isinstance(tc_list, list):
+            for tc in tc_list:
+                if not isinstance(tc, dict):
+                    continue
+                name = str(tc.get("name") or tc.get("tool_name") or "tool")
+                raw_args = tc.get("args") or tc.get("arguments") or {}
+                norm_args: dict = {}
+                if isinstance(raw_args, dict):
+                    for k, v in raw_args.items():
+                        if isinstance(v, str) and len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+                            try:
+                                norm_args[k] = json.loads(v)
+                            except json.JSONDecodeError:
+                                norm_args[k] = v.strip('"')
+                        else:
+                            norm_args[k] = v
+                key = summarize_tool_call(name, norm_args)
+                tools.append(key)
+                tool_counts[key] += 1
+                if key == last_tool_key:
+                    retries += 1
+                last_tool_key = key
+
+        if ev_type in {"TOOL_RESULT", "GENERIC"}:
+            exit_code = ev.get("exit_code")
+            if isinstance(exit_code, int) and exit_code != 0:
+                errors += 1
+            else:
+                content = str(ev.get("content", ""))
+                m_exit = _EXIT_CODE_RE.search(content)
+                if m_exit and int(m_exit.group(1)) != 0:
+                    errors += 1
+                elif not m_exit and exit_code is None and _ERROR_TEXT_RE.search(content):
+                    errors += 1
+
+        if ev_type in {"MODEL_OUTPUT", "PLANNER_RESPONSE"} or source == "model":
+            if ev_type == "PLANNER_RESPONSE" or ev_type == "MODEL_OUTPUT":
+                turns += 1
+            usage = ev.get("usage") if isinstance(ev.get("usage"), dict) else ev
+            ctx = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0) + int(
+                usage.get("cache_read_tokens") or usage.get("cached_tokens") or 0
+            )
+            peak_ctx = max(peak_ctx, ctx)
+
+    if errors > 0:
+        status = f"err:{errors}"
+    if not intent:
+        intent = "(no user prompt)"
+
+    return {
+        "id": conv_id[:8],
+        "intent": intent,
+        "tools": tools,
+        "tool_counts": dict(tool_counts),
+        "turns": turns,
+        "retries": retries,
+        "errors": errors,
+        "peak_ctx": peak_ctx,
+        "outcome": status,
+    }
+
+
+def format_digest_lines(digests: list[dict]) -> str:
+    if not digests:
+        return "no transcripts\n"
+    out: list[str] = []
+    agg_tools: Counter[str] = Counter()
+    total_retries = 0
+    total_errors = 0
+    for d in digests:
+        agg_tools.update(d["tool_counts"])
+        total_retries += d["retries"]
+        total_errors += d["errors"]
+        seq = _compress_sequence(d["tools"])
+        meta = f"t={d['turns']} r={d['retries']} {d['outcome']}"
+        out.append(f"[{d['id']}] {d['intent']} | {seq} | {meta}")
+    top_tools = ", ".join(f"{k}:{v}" for k, v in agg_tools.most_common(5)) or "-"
+    out.append(
+        f"summary: {len(digests)} sessions | retries={total_retries} errors={total_errors} | top: {top_tools}"
+    )
+    return "\n".join(out) + "\n"
+
+
+def _find_transcripts(agy_dir: Path, limit: int) -> list[Path]:
+    brain = agy_dir / "brain"
+    if not brain.is_dir():
+        return []
+    candidates = list(brain.glob("*/.system_generated/logs/transcript.jsonl"))
+    if not candidates:
+        candidates = list(brain.glob("*/.system_generated/logs/transcript_full.jsonl"))
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return candidates[:limit]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Compress transcripts into compact timelines.")
+    parser.add_argument("paths", nargs="*", help="Transcript JSONL files (default: latest from agy dir).")
+    parser.add_argument("--agy-dir", type=Path, default=DEFAULT_AGY_DIR)
+    parser.add_argument("--limit", type=int, default=10)
+    args = parser.parse_args()
+
+    files = [Path(p) for p in args.paths] if args.paths else _find_transcripts(args.agy_dir, args.limit)
+    digests = [digest_transcript(p) for p in files if p.is_file()]
+    sys.stdout.write(format_digest_lines(digests))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
