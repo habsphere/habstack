@@ -1,0 +1,7 @@
+{
+  "id": "t03-feature-ttl-cache",
+  "kind": "feature",
+  "prompt": "Update TTLCache in cache.py to enforce TTL expiration (using the injected clock callable) and max_size LRU eviction on set(). Keep get(key, default=None), set(key, value), and __len__ working. Verify with Python.",
+  "grader": "grade.py",
+  "timeout_s": 150
+}

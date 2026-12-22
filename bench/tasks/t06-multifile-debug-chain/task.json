@@ -1,0 +1,7 @@
+{
+  "id": "t06-multifile-debug-chain",
+  "kind": "debug",
+  "prompt": "Run python3 run_pipeline.py to see the broken summary report. Trace the bug through pipeline/ and fix the root cause so run_pipeline.py prints total_ms=4500 and count=3 (only status='ok' events within the 2000ms threshold).",
+  "grader": "grade.py",
+  "timeout_s": 180
+}

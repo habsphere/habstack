@@ -1,0 +1,7 @@
+{
+  "id": "t01-debug-off-by-one",
+  "kind": "debug",
+  "prompt": "Fix the off-by-one pagination bug in paginate.py so all boundary cases (page 1, middle page, last page, empty list, out-of-range page) return the right slice and has_next flag. Verify with Python.",
+  "grader": "grade.py",
+  "timeout_s": 120
+}

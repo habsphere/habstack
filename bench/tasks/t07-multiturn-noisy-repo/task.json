@@ -1,0 +1,12 @@
+{
+  "id": "t07-multiturn-noisy-repo",
+  "kind": "multiturn",
+  "prompts": [
+    "Run python3 -m unittest discover -s tests -v and summarize which tests fail and why. Do not edit files yet.",
+    "Fix the currency rounding bug in ledger/money.py so round_cents rounds half-up properly, then verify with python3 -m unittest discover -s tests -v.",
+    "Now fix the fee calculation bug in ledger/fees.py so test_fees passes, and check git status and git diff.",
+    "Add clamp_amount(value: float, lo: float, hi: float) -> float to ledger/money.py and use it in ledger/transfers.py (raising ValueError when amount is negative or above max_limit). Verify with python3 -m unittest discover -s tests -v."
+  ],
+  "grader": "grade.py",
+  "timeout_s": 180
+}
