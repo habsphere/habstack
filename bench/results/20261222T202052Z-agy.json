@@ -1,0 +1,137 @@
+{
+  "meta": {
+    "timestamp": "20261222T202052Z",
+    "driver": "agy",
+    "trials": 2,
+    "model": null,
+    "effort": null,
+    "auto_route": false
+  },
+  "summary": {
+    "overall": {
+      "vanilla": {
+        "n": 2,
+        "passed": 2,
+        "pass_rate": 1.0,
+        "median_ewu_green": 241651.8,
+        "median_ewu_all": 241651.8,
+        "median_turns": 10.0,
+        "hook_hits": 0,
+        "hook_rewrites": 0,
+        "hook_briefs": 0
+      },
+      "habstack": {
+        "n": 2,
+        "passed": 2,
+        "pass_rate": 1.0,
+        "median_ewu_green": 219868.95,
+        "median_ewu_all": 219868.95,
+        "median_turns": 10.0,
+        "hook_hits": 127,
+        "hook_rewrites": 8,
+        "hook_briefs": 2
+      }
+    },
+    "ewu_to_green_delta_pct": -9.0,
+    "per_task": {
+      "t07-multiturn-noisy-repo": {
+        "vanilla": {
+          "n": 2,
+          "passed": 2,
+          "pass_rate": 1.0,
+          "median_ewu_green": 241651.8,
+          "median_ewu_all": 241651.8,
+          "median_turns": 10.0,
+          "hook_hits": 0,
+          "hook_rewrites": 0,
+          "hook_briefs": 0
+        },
+        "habstack": {
+          "n": 2,
+          "passed": 2,
+          "pass_rate": 1.0,
+          "median_ewu_green": 219868.95,
+          "median_ewu_all": 219868.95,
+          "median_turns": 10.0,
+          "hook_hits": 127,
+          "hook_rewrites": 8,
+          "hook_briefs": 2
+        }
+      }
+    }
+  },
+  "trials": [
+    {
+      "task_id": "t07-multiturn-noisy-repo",
+      "task_kind": "multiturn",
+      "arm": "vanilla",
+      "trial": 0,
+      "order": 0,
+      "passed": true,
+      "exit_code": 0,
+      "ewu": 241758.4,
+      "turns": 10,
+      "duration_s": 45.2,
+      "grader_output": "PASS",
+      "error": "",
+      "hook_hits": 0,
+      "hook_rewrites": 0,
+      "hook_brief_injected": 0,
+      "effort_used": ""
+    },
+    {
+      "task_id": "t07-multiturn-noisy-repo",
+      "task_kind": "multiturn",
+      "arm": "habstack",
+      "trial": 0,
+      "order": 1,
+      "passed": true,
+      "exit_code": 0,
+      "ewu": 228782.3,
+      "turns": 10,
+      "duration_s": 39.42,
+      "grader_output": "PASS",
+      "error": "",
+      "hook_hits": 68,
+      "hook_rewrites": 4,
+      "hook_brief_injected": 1,
+      "effort_used": ""
+    },
+    {
+      "task_id": "t07-multiturn-noisy-repo",
+      "task_kind": "multiturn",
+      "arm": "habstack",
+      "trial": 1,
+      "order": 0,
+      "passed": true,
+      "exit_code": 0,
+      "ewu": 210955.6,
+      "turns": 10,
+      "duration_s": 49.54,
+      "grader_output": "PASS",
+      "error": "",
+      "hook_hits": 59,
+      "hook_rewrites": 4,
+      "hook_brief_injected": 1,
+      "effort_used": ""
+    },
+    {
+      "task_id": "t07-multiturn-noisy-repo",
+      "task_kind": "multiturn",
+      "arm": "vanilla",
+      "trial": 1,
+      "order": 1,
+      "passed": true,
+      "exit_code": 0,
+      "ewu": 241545.2,
+      "turns": 10,
+      "duration_s": 44.8,
+      "grader_output": "PASS",
+      "error": "",
+      "hook_hits": 0,
+      "hook_rewrites": 0,
+      "hook_brief_injected": 0,
+      "effort_used": ""
+    }
+  ]
+}
