@@ -289,10 +289,22 @@ class TestSlice2CLI(unittest.TestCase):
             self.assertEqual(out_sw.get("terminationBehavior"), "terminate")
             self.assertIn("model switch", out_sw["injectSteps"][0]["errorMessage"]["userMessage"])
 
-            # 2. drift_guard: 60k user-only notice + debounce, 100k cap + debounce, reset on CHECKPOINT
+            # 2. drift_guard: skip high-ctx fresh burst, warn at 80k+20t, snapshot at 80k+35t (0 LLM tokens), reset on CHECKPOINT
             _write_transcript(
                 tp,
-                [{"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 65000, "cache_read_tokens": 0}],
+                [
+                    {"step_index": i, "type": "PLANNER_RESPONSE", "input_tokens": 250000, "cache_read_tokens": 0}
+                    for i in range(1, 11)
+                ],
+            )
+            self.assertEqual(json.loads(_run_py(RUN_HOOK, ["drift_guard"], stdin=json.dumps(base_payload)).stdout), {})
+
+            _write_transcript(
+                tp,
+                [
+                    {"step_index": i, "type": "PLANNER_RESPONSE", "input_tokens": 85000, "cache_read_tokens": 0}
+                    for i in range(1, 21)
+                ],
             )
             d1 = json.loads(_run_py(RUN_HOOK, ["drift_guard"], stdin=json.dumps(base_payload)).stdout)
             self.assertEqual(d1["injectSteps"][0]["systemMessage"]["systemMessage"], "")
@@ -301,20 +313,26 @@ class TestSlice2CLI(unittest.TestCase):
 
             _write_transcript(
                 tp,
-                [{"step_index": 2, "type": "PLANNER_RESPONSE", "input_tokens": 105000, "cache_read_tokens": 0}],
+                [
+                    {"step_index": i, "type": "PLANNER_RESPONSE", "input_tokens": 5000, "cache_read_tokens": 85000}
+                    for i in range(1, 36)
+                ],
             )
             d2 = json.loads(_run_py(RUN_HOOK, ["drift_guard"], stdin=json.dumps(base_payload)).stdout)
-            self.assertIn("cap", d2["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
+            self.assertEqual(d2["injectSteps"][0]["systemMessage"]["systemMessage"], "")
+            self.assertIn("handoff saved", d2["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
             self.assertEqual(json.loads(_run_py(RUN_HOOK, ["drift_guard"], stdin=json.dumps(base_payload)).stdout), {})
 
             _write_transcript(
                 tp,
-                [
-                    {"step_index": 3, "type": "CHECKPOINT", "input_tokens": 1000, "cache_read_tokens": 0},
-                    {"step_index": 4, "type": "PLANNER_RESPONSE", "input_tokens": 62000, "cache_read_tokens": 0},
+                [{"step_index": 40, "type": "CHECKPOINT", "input_tokens": 1000, "cache_read_tokens": 0}]
+                + [
+                    {"step_index": 40 + i, "type": "PLANNER_RESPONSE", "input_tokens": 82000, "cache_read_tokens": 0}
+                    for i in range(1, 21)
                 ],
             )
             d3 = json.loads(_run_py(RUN_HOOK, ["drift_guard"], stdin=json.dumps(base_payload)).stdout)
+            self.assertEqual(d3["injectSteps"][0]["systemMessage"]["systemMessage"], "")
             self.assertIn("warn", d3["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
 
             # 3. dup_read_guard: first allow, dup deny, sub-range deny, allow after mtime change, allow after compaction
