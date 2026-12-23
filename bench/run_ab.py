@@ -124,18 +124,56 @@ def init_task_repo(task: TaskSpec, base_dir: Path) -> Path:
     return repo
 
 
-def create_trial_worktree(base_repo: Path, worktree_path: Path, arm: str) -> None:
+def create_trial_worktree(
+    base_repo: Path,
+    worktree_path: Path,
+    arm: str,
+    driver_name: str = "agy",
+    no_skills: bool = False,
+    exclude_skills: set[str] | None = None,
+) -> None:
     subprocess.run(
         ["git", "worktree", "add", "-q", "--detach", str(worktree_path), "HEAD"],
         cwd=base_repo,
         check=True,
     )
-    if arm == "habstack" and PLUGIN_SRC.is_dir():
+    if arm != "habstack":
+        return
+    if driver_name == "claude":
+        settings_dst = worktree_path / ".claude" / "settings.json"
+        settings_dst.parent.mkdir(parents=True, exist_ok=True)
+        hook_script = (REPO_ROOT / "hooks" / "claude" / "pre_tool_use.py").resolve()
+        settings = {
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "Bash",
+                        "hooks": [{"type": "command", "command": f"python3 {hook_script}"}],
+                    }
+                ]
+            }
+        }
+        settings_dst.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+        rule_src = REPO_ROOT / "rules" / "core.md"
+        if rule_src.is_file():
+            (worktree_path / "CLAUDE.md").write_text(rule_src.read_text(encoding="utf-8"), encoding="utf-8")
+        return
+    if driver_name == "mcode":
+        return
+    if PLUGIN_SRC.is_dir():
         dst = worktree_path / ".agents" / "plugins" / "habstack"
         dst.parent.mkdir(parents=True, exist_ok=True)
         if not dst.exists():
             # Real directory copy: headless agy skips symlinked plugin dirs.
             shutil.copytree(PLUGIN_SRC, dst, symlinks=False)
+        skills_dst = dst / "skills"
+        if no_skills and skills_dst.exists():
+            shutil.rmtree(skills_dst, ignore_errors=True)
+        elif exclude_skills and skills_dst.is_dir():
+            for name in exclude_skills:
+                target = skills_dst / name
+                if target.is_dir():
+                    shutil.rmtree(target, ignore_errors=True)
 
 
 def remove_trial_worktree(base_repo: Path, worktree_path: Path) -> None:
@@ -185,12 +223,30 @@ def _extract_agy_metrics(stdout: str, harness: str = "agy") -> tuple[float, int]
     uncached = cache_w = cache_r = out_tok = think_tok = turns = 0
     for obj in objs:
         usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else obj
-        if any(k in usage for k in ("input_tokens", "cache_read_tokens", "output_tokens", "prompt_tokens")):
-            uncached += int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
-            cache_w += int(usage.get("cache_write_tokens") or usage.get("cache_creation_input_tokens") or 0)
-            cache_r += int(usage.get("cache_read_tokens") or usage.get("cached_tokens") or 0)
-            out_tok += int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
-            think_tok += int(usage.get("thinking_tokens") or 0)
+        if any(
+            k in usage
+            for k in (
+                "input_tokens",
+                "cache_read_tokens",
+                "output_tokens",
+                "prompt_tokens",
+                "inputTokens",
+                "cacheReadTokens",
+                "outputTokens",
+            )
+        ):
+            uncached += int(usage.get("input_tokens") or usage.get("prompt_tokens") or usage.get("inputTokens") or 0)
+            cache_w += int(
+                usage.get("cache_write_tokens")
+                or usage.get("cache_creation_input_tokens")
+                or usage.get("cacheWriteTokens")
+                or 0
+            )
+            cache_r += int(
+                usage.get("cache_read_tokens") or usage.get("cached_tokens") or usage.get("cacheReadTokens") or 0
+            )
+            out_tok += int(usage.get("output_tokens") or usage.get("completion_tokens") or usage.get("outputTokens") or 0)
+            think_tok += int(usage.get("thinking_tokens") or usage.get("thinkingTokens") or 0)
         if isinstance(obj.get("num_turns"), int):
             turns = max(turns, obj["num_turns"])
         elif isinstance(obj.get("turns"), int):
@@ -432,7 +488,18 @@ def run_mcode_driver(
     total_ewu = 0.0
     total_turns = 0
     for idx, prompt in enumerate(prompt_list):
-        cmd = ["mcode", "exec", "--cwd", str(worktree_path)]
+        cmd = [
+            "mcode",
+            "exec",
+            "--cwd",
+            str(worktree_path),
+            "--permission",
+            "full",
+            "--output-format",
+            "json",
+            "--timeout",
+            f"{task.timeout_s}s",
+        ]
         if model:
             cmd.extend(["--model", model])
         if effort:
@@ -511,9 +578,36 @@ def summarize_results(trials: list[TrialResult]) -> dict:
             for arm in ("vanilla", "habstack")
         }
 
+    paired_v: list[float] = []
+    paired_h: list[float] = []
+    pass_regressions: list[str] = []
+    for tid, arms in per_task.items():
+        v_ok = [t.ewu for t in trials if t.task_id == tid and t.arm == "vanilla" and t.passed]
+        h_ok = [t.ewu for t in trials if t.task_id == tid and t.arm == "habstack" and t.passed]
+        if arms["habstack"]["pass_rate"] < arms["vanilla"]["pass_rate"]:
+            pass_regressions.append(tid)
+        if v_ok and h_ok:
+            paired_v.extend(v_ok)
+            paired_h.extend(h_ok)
+    paired_delta_pct = None
+    if paired_v and paired_h:
+        pv, ph = statistics.median(paired_v), statistics.median(paired_h)
+        if pv:
+            paired_delta_pct = round(((ph - pv) / pv) * 100.0, 1)
+
+    order_medians = {}
+    for arm in ("vanilla", "habstack"):
+        order_medians[arm] = {}
+        for ord_idx in (0, 1):
+            xs = [t.ewu for t in trials if t.arm == arm and t.order == ord_idx and t.passed]
+            order_medians[arm][str(ord_idx)] = round(statistics.median(xs), 2) if xs else None
+
     return {
         "overall": overall,
         "ewu_to_green_delta_pct": ewu_delta_pct,
+        "paired_ewu_delta_pct": paired_delta_pct,
+        "pass_regressions": pass_regressions,
+        "order_medians": order_medians,
         "per_task": per_task,
     }
 
@@ -529,6 +623,10 @@ def render_scorecard_md(meta: dict, summary: dict) -> str:
     ]
     if meta.get("model"):
         lines.append(f"- model: `{meta['model']}` | effort: `{meta.get('effort') or 'default'}`")
+    if meta.get("no_skills"):
+        lines.append("- ablation: `no-skills`")
+    elif meta.get("exclude_skills"):
+        lines.append(f"- ablation: `exclude={','.join(meta['exclude_skills'])}`")
     lines.extend([
         "",
         "## Overall",
@@ -545,6 +643,16 @@ def render_scorecard_md(meta: dict, summary: dict) -> str:
     delta = summary["ewu_to_green_delta_pct"]
     if delta is not None:
         lines.append(f"\nEWU-to-Green delta (habstack vs vanilla): `{delta:+.1f}%`")
+    pdelta = summary.get("paired_ewu_delta_pct")
+    if pdelta is not None and pdelta != delta:
+        lines.append(f"Paired EWU-to-Green delta (both arms pass): `{pdelta:+.1f}%`")
+    if summary.get("pass_regressions"):
+        lines.append(f"Pass regressions: `{', '.join(summary['pass_regressions'])}`")
+    om = summary.get("order_medians") or {}
+    if om:
+        v0, v1 = _fmt(om.get("vanilla", {}).get("0")), _fmt(om.get("vanilla", {}).get("1"))
+        h0, h1 = _fmt(om.get("habstack", {}).get("0")), _fmt(om.get("habstack", {}).get("1"))
+        lines.append(f"Order medians (order 0 / 1): vanilla=`{v0} / {v1}` habstack=`{h0} / {h1}`")
     hs = summary["overall"]["habstack"]
     lines.append(
         f"Hook telemetry (habstack): hits=`{hs['hook_hits']}` rewrites=`{hs['hook_rewrites']}` briefs=`{hs['hook_briefs']}`"
@@ -582,13 +690,34 @@ def run_benchmark(
     auto_route: bool = False,
     cooldown_s: float = 0.0,
     results_dir: Path | None = RESULTS_DIR,
+    no_skills: bool = False,
+    exclude_skills: list[str] | None = None,
+    warmup: bool = False,
 ) -> tuple[dict, str, list[TrialResult]]:
     driver = DRIVERS[driver_name]
     all_results: list[TrialResult] = []
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    excl_set = set(exclude_skills or [])
 
     with tempfile.TemporaryDirectory(prefix="habstack-bench-") as tmp:
         tmp_path = Path(tmp)
+        if warmup and tasks:
+            warm_task = TaskSpec(
+                id="warmup",
+                kind="warmup",
+                prompt="Reply ok. Do not edit files.",
+                grader=tasks[0].grader,
+                timeout_s=60,
+                path=tasks[0].path,
+                prompts=("Reply ok. Do not edit files.",),
+            )
+            warm_repo = init_task_repo(warm_task, tmp_path)
+            warm_wt = tmp_path / "warmup-wt"
+            create_trial_worktree(warm_repo, warm_wt, "vanilla", driver_name=driver_name)
+            try:
+                driver(warm_task, warm_wt, "vanilla", model=model, effort=effort, hook_log=None)
+            finally:
+                remove_trial_worktree(warm_repo, warm_wt)
         for task in tasks:
             base_repo = init_task_repo(task, tmp_path)
             for trial_idx in range(trials_per_arm):
@@ -598,7 +727,14 @@ def run_benchmark(
                     wt_path = tmp_path / f"{task.id}-{arm}-t{trial_idx}"
                     hook_log = tmp_path / f"{task.id}-{arm}-t{trial_idx}.hooks.jsonl" if arm == "habstack" else None
                     effort_used = _route_effort(task, arm, effort, auto_route)
-                    create_trial_worktree(base_repo, wt_path, arm)
+                    create_trial_worktree(
+                        base_repo,
+                        wt_path,
+                        arm,
+                        driver_name=driver_name,
+                        no_skills=no_skills,
+                        exclude_skills=excl_set,
+                    )
                     t0 = time.monotonic()
                     try:
                         rc, ewu, turns, err = driver(
@@ -640,6 +776,8 @@ def run_benchmark(
         "model": model,
         "effort": effort,
         "auto_route": auto_route,
+        "no_skills": no_skills,
+        "exclude_skills": sorted(excl_set),
     }
     md = render_scorecard_md(meta, summary)
 
@@ -663,6 +801,9 @@ def main() -> int:
     parser.add_argument("--model", default=None)
     parser.add_argument("--effort", default=None)
     parser.add_argument("--auto-route", action="store_true", help="Route simple habstack tasks to --effort low.")
+    parser.add_argument("--no-skills", action="store_true", help="Ablate all skills from habstack arm.")
+    parser.add_argument("--exclude-skill", action="append", default=[], help="Ablate a named skill (repeatable).")
+    parser.add_argument("--warmup", action="store_true", help="Run 1 throwaway warmup prompt to reduce cold-cache bias.")
     parser.add_argument("--cooldown-s", type=float, default=0.0)
     parser.add_argument("--no-write", action="store_true", help="Do not write scorecard files.")
     args = parser.parse_args()
@@ -682,6 +823,9 @@ def main() -> int:
         auto_route=args.auto_route,
         cooldown_s=args.cooldown_s,
         results_dir=None if args.no_write else RESULTS_DIR,
+        no_skills=args.no_skills,
+        exclude_skills=args.exclude_skill,
+        warmup=args.warmup,
     )
     sys.stdout.write(md)
     return 0

@@ -1,46 +1,139 @@
 #!/usr/bin/env python3
-"""h-install: Non-destructive single-project enabler for the habstack agy plugin."""
+"""h-install: Non-destructive single-project enabler for the habstack agy plugin.
+
+Installs a thin stub directory inside <project>/.agents/plugins/habstack (no symlinks
+pointing outside the project root). Hooks execute the live habstack run_hook.py by
+absolute path; plugin.json, rules, and skills are written only when content changes.
+"""
 
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
+import shutil
 import sys
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_SRC = REPO_ROOT / "hooks" / "agy" / "plugin"
+MARKER_NAME = ".habstack-install.json"
 
 
-def _link(src: Path, dest: Path, dry_run: bool) -> None:
-    if dest.is_symlink() and dest.resolve() == src.resolve():
-        print(f"ok {dest} -> {src}")
-        return
-    if dest.exists() or dest.is_symlink():
-        if dest.is_symlink():
-            print(f"update {dest} -> {src}")
-            if not dry_run:
-                dest.unlink()
-                dest.symlink_to(src)
-        else:
-            print(f"skip {dest} (exists, not symlink)", file=sys.stderr)
-        return
-    print(f"link {dest} -> {src}")
+def _is_habstack_symlink(dest: Path, expected_prefix: Path) -> bool:
+    if not dest.is_symlink():
+        return False
+    try:
+        dest.resolve().relative_to(expected_prefix.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _is_habstack_stub(dest: Path, expected_prefix: Path) -> bool:
+    if not dest.is_dir() or dest.is_symlink():
+        return False
+    marker = dest / MARKER_NAME
+    if not marker.is_file():
+        return False
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        src = Path(str(data.get("source") or "")).resolve()
+        src.relative_to(expected_prefix.resolve())
+        return True
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+
+
+def _write_if_changed(dest: Path, content: str, dry_run: bool) -> bool:
+    if dest.is_file() and not dest.is_symlink():
+        try:
+            if dest.read_text(encoding="utf-8") == content:
+                return False
+        except OSError:
+            pass
     if not dry_run:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.symlink_to(src)
+        dest.write_text(content, encoding="utf-8")
+    return True
 
 
-def _unlink_if_habstack(dest: Path, expected_target_prefix: Path, dry_run: bool) -> None:
-    if not dest.is_symlink():
-        return
-    try:
-        resolved = dest.resolve()
-        resolved.relative_to(expected_target_prefix.resolve())
-    except ValueError:
-        return
-    print(f"unlink {dest}")
+def _render_hooks_json(src_hooks: Path, run_hook_abs: Path) -> str:
+    raw = src_hooks.read_text(encoding="utf-8")
+    rewritten = raw.replace("python3 ./run_hook.py ", f"python3 {run_hook_abs} ")
+    data = json.loads(rewritten)
+    return json.dumps(data, indent=2) + "\n"
+
+
+def _install_stub(src: Path, dest: Path, repo_root: Path, dry_run: bool) -> None:
+    if dest.exists() or dest.is_symlink():
+        if _is_habstack_symlink(dest, repo_root):
+            print(f"replace symlink {dest} -> stub")
+            if not dry_run:
+                dest.unlink()
+        elif not _is_habstack_stub(dest, repo_root):
+            print(f"skip {dest} (exists, not managed by habstack)", file=sys.stderr)
+            return
+
     if not dry_run:
-        dest.unlink()
+        dest.mkdir(parents=True, exist_ok=True)
+
+    changed: list[str] = []
+
+    marker_content = json.dumps({"source": str(repo_root.resolve())}, indent=2) + "\n"
+    if _write_if_changed(dest / MARKER_NAME, marker_content, dry_run):
+        changed.append(MARKER_NAME)
+
+    plugin_json = (src / "plugin.json").read_text(encoding="utf-8")
+    if _write_if_changed(dest / "plugin.json", plugin_json, dry_run):
+        changed.append("plugin.json")
+
+    hooks_json = _render_hooks_json(src / "hooks.json", (src / "run_hook.py").resolve())
+    if _write_if_changed(dest / "hooks.json", hooks_json, dry_run):
+        changed.append("hooks.json")
+
+    # Sync rule file (resolve symlink source to actual rules/core.md content)
+    rule_src = (src / "rules" / "AGENTS.md").resolve()
+    if rule_src.is_file():
+        if _write_if_changed(dest / "rules" / "AGENTS.md", rule_src.read_text(encoding="utf-8"), dry_run):
+            changed.append("rules/AGENTS.md")
+
+    # Sync active skills by content (no symlinks pointing outside project root)
+    skills_src = (src / "skills").resolve()
+    skills_dest = dest / "skills"
+    expected_skills: set[str] = set()
+    if skills_src.is_dir():
+        for skill_dir in sorted(p for p in skills_src.iterdir() if p.is_dir()):
+            skill_md = skill_dir / "SKILL.md"
+            if not skill_md.is_file():
+                continue
+            expected_skills.add(skill_dir.name)
+            rel = f"skills/{skill_dir.name}/SKILL.md"
+            if _write_if_changed(skills_dest / skill_dir.name / "SKILL.md", skill_md.read_text(encoding="utf-8"), dry_run):
+                changed.append(rel)
+
+    # Remove stale skill dirs previously synced into the stub
+    if skills_dest.is_dir() and not skills_dest.is_symlink():
+        for existing in sorted(p for p in skills_dest.iterdir() if p.is_dir() and p.name not in expected_skills):
+            changed.append(f"-skills/{existing.name}")
+            if not dry_run:
+                shutil.rmtree(existing)
+
+    if changed:
+        print(f"stub {dest} ({', '.join(changed)})")
+    else:
+        print(f"ok {dest} (up to date)")
+
+
+def _uninstall(dest: Path, expected_prefix: Path, dry_run: bool) -> None:
+    if _is_habstack_symlink(dest, expected_prefix):
+        print(f"unlink {dest}")
+        if not dry_run:
+            dest.unlink()
+        return
+    if _is_habstack_stub(dest, expected_prefix):
+        print(f"remove {dest}")
+        if not dry_run:
+            shutil.rmtree(dest)
 
 
 def main() -> int:
@@ -63,9 +156,9 @@ def main() -> int:
     proj = args.path.resolve()
     dest = proj / ".agents" / "plugins" / "habstack"
     if args.uninstall:
-        _unlink_if_habstack(dest, REPO_ROOT, args.dry_run)
+        _uninstall(dest, REPO_ROOT, args.dry_run)
         return 0
-    _link(PLUGIN_SRC, dest, args.dry_run)
+    _install_stub(PLUGIN_SRC, dest, REPO_ROOT, args.dry_run)
     return 0
 
 
