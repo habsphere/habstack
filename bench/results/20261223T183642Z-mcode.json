@@ -1,0 +1,103 @@
+{
+  "meta": {
+    "timestamp": "20261223T183642Z",
+    "driver": "mcode",
+    "trials": 1,
+    "model": null,
+    "effort": null,
+    "auto_route": false,
+    "no_skills": false,
+    "exclude_skills": []
+  },
+  "summary": {
+    "overall": {
+      "vanilla": {
+        "n": 1,
+        "passed": 1,
+        "pass_rate": 1.0,
+        "median_ewu_green": 0.0,
+        "median_ewu_all": 0.0,
+        "median_turns": 1,
+        "hook_hits": 0,
+        "hook_rewrites": 0,
+        "hook_briefs": 0
+      },
+      "habstack": {
+        "n": 1,
+        "passed": 1,
+        "pass_rate": 1.0,
+        "median_ewu_green": 0.0,
+        "median_ewu_all": 0.0,
+        "median_turns": 1,
+        "hook_hits": 0,
+        "hook_rewrites": 0,
+        "hook_briefs": 0
+      }
+    },
+    "ewu_to_green_delta_pct": null,
+    "per_task": {
+      "t01-debug-off-by-one": {
+        "vanilla": {
+          "n": 1,
+          "passed": 1,
+          "pass_rate": 1.0,
+          "median_ewu_green": 0.0,
+          "median_ewu_all": 0.0,
+          "median_turns": 1,
+          "hook_hits": 0,
+          "hook_rewrites": 0,
+          "hook_briefs": 0
+        },
+        "habstack": {
+          "n": 1,
+          "passed": 1,
+          "pass_rate": 1.0,
+          "median_ewu_green": 0.0,
+          "median_ewu_all": 0.0,
+          "median_turns": 1,
+          "hook_hits": 0,
+          "hook_rewrites": 0,
+          "hook_briefs": 0
+        }
+      }
+    }
+  },
+  "trials": [
+    {
+      "task_id": "t01-debug-off-by-one",
+      "task_kind": "debug",
+      "arm": "vanilla",
+      "trial": 0,
+      "order": 0,
+      "passed": true,
+      "exit_code": 0,
+      "ewu": 0.0,
+      "turns": 1,
+      "duration_s": 57.35,
+      "grader_output": "PASS",
+      "error": "",
+      "hook_hits": 0,
+      "hook_rewrites": 0,
+      "hook_brief_injected": 0,
+      "effort_used": ""
+    },
+    {
+      "task_id": "t01-debug-off-by-one",
+      "task_kind": "debug",
+      "arm": "habstack",
+      "trial": 0,
+      "order": 1,
+      "passed": true,
+      "exit_code": 0,
+      "ewu": 0.0,
+      "turns": 1,
+      "duration_s": 54.48,
+      "grader_output": "PASS",
+      "error": "",
+      "hook_hits": 0,
+      "hook_rewrites": 0,
+      "hook_brief_injected": 0,
+      "effort_used": ""
+    }
+  ]
+}

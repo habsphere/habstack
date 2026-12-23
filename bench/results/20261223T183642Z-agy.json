@@ -1,0 +1,103 @@
+{
+  "meta": {
+    "timestamp": "20261223T183642Z",
+    "driver": "agy",
+    "trials": 1,
+    "model": null,
+    "effort": null,
+    "auto_route": false,
+    "no_skills": true,
+    "exclude_skills": []
+  },
+  "summary": {
+    "overall": {
+      "vanilla": {
+        "n": 1,
+        "passed": 1,
+        "pass_rate": 1.0,
+        "median_ewu_green": 230858.0,
+        "median_ewu_all": 230858.0,
+        "median_turns": 10,
+        "hook_hits": 0,
+        "hook_rewrites": 0,
+        "hook_briefs": 0
+      },
+      "habstack": {
+        "n": 1,
+        "passed": 1,
+        "pass_rate": 1.0,
+        "median_ewu_green": 236733.5,
+        "median_ewu_all": 236733.5,
+        "median_turns": 10,
+        "hook_hits": 68,
+        "hook_rewrites": 3,
+        "hook_briefs": 1
+      }
+    },
+    "ewu_to_green_delta_pct": 2.5,
+    "per_task": {
+      "t07-multiturn-noisy-repo": {
+        "vanilla": {
+          "n": 1,
+          "passed": 1,
+          "pass_rate": 1.0,
+          "median_ewu_green": 230858.0,
+          "median_ewu_all": 230858.0,
+          "median_turns": 10,
+          "hook_hits": 0,
+          "hook_rewrites": 0,
+          "hook_briefs": 0
+        },
+        "habstack": {
+          "n": 1,
+          "passed": 1,
+          "pass_rate": 1.0,
+          "median_ewu_green": 236733.5,
+          "median_ewu_all": 236733.5,
+          "median_turns": 10,
+          "hook_hits": 68,
+          "hook_rewrites": 3,
+          "hook_briefs": 1
+        }
+      }
+    }
+  },
+  "trials": [
+    {
+      "task_id": "t07-multiturn-noisy-repo",
+      "task_kind": "multiturn",
+      "arm": "vanilla",
+      "trial": 0,
+      "order": 0,
+      "passed": true,
+      "exit_code": 0,
+      "ewu": 230858.0,
+      "turns": 10,
+      "duration_s": 52.15,
+      "grader_output": "PASS",
+      "error": "",
+      "hook_hits": 0,
+      "hook_rewrites": 0,
+      "hook_brief_injected": 0,
+      "effort_used": ""
+    },
+    {
+      "task_id": "t07-multiturn-noisy-repo",
+      "task_kind": "multiturn",
+      "arm": "habstack",
+      "trial": 0,
+      "order": 1,
+      "passed": true,
+      "exit_code": 0,
+      "ewu": 236733.5,
+      "turns": 10,
+      "duration_s": 49.88,
+      "grader_output": "PASS",
+      "error": "",
+      "hook_hits": 68,
+      "hook_rewrites": 3,
+      "hook_brief_injected": 1,
+      "effort_used": ""
+    }
+  ]
+}
