@@ -17,8 +17,8 @@ Implement every capability at the lowest-token tier possible:
 Enable habstack for a single project (non-destructive):
 
 ```bash
-./utils/h-install /path/to/project             # Antigravity CLI (agy)
-./utils/h-install /path/to/project --uninstall # Remove symlink
+./utils/h-install /path/to/project             # Antigravity CLI (agy): installs stub plugin dir (no external symlinks)
+./utils/h-install /path/to/project --uninstall # Remove stub plugin dir (or legacy symlink)
 ./utils/h-install --harness claude             # Claude Code settings snippet
 ./utils/h-install --harness mcode              # MiniMax Code hook command
 ```
@@ -39,8 +39,8 @@ Enable habstack for a single project (non-destructive):
 - **Telemetry & routing:** `h-audit-tools`, `h-digest-logs`, `h-route`, `h-install`
 
 ### Rules & Active Skills
-- `rules/core.md` (`106/300` est_tokens): default `lvl0` TERSE output (`lvl1` concise, `lvl2` standard via user prefix), tool-first routing, overwrite-only docs.
-- `skills/active/`: `det-map`, `glossary`, `handoff`, `model-router`, `pattern-mine` (`899` est_tokens total; see `docs/context-bill.md`).
+- `rules/core.md` (`136/300` est_tokens): default `lvl0` TERSE for all replies unless prompt asks `lvl1`/`lvl2`, no trailing offers, terse != less rigor, tool-first routing, overwrite-only docs.
+- `skills/active/`: `det-map`, `glossary`, `handoff`, `model-router`, `pattern-mine` (`899` est_tokens total; `1035` passive bill in `docs/context-bill.md`).
 
 ## Telemetry & Benchmarks
 
@@ -54,10 +54,15 @@ python3 -m telemetry.context_bill --write     # Regenerate docs/context-bill.md
 
 python3 bench/run_ab.py --dry-run             # Verify A/B runner offline
 python3 bench/run_ab.py --driver agy --tasks t07-multiturn-noisy-repo --trials 2
+python3 bench/run_ab.py --driver claude --tasks t01-debug-off-by-one t07-multiturn-noisy-repo --trials 2
+python3 bench/run_ab.py --driver mcode --tasks t01-debug-off-by-one --trials 1
+python3 bench/run_ab.py --driver agy --tasks t07-multiturn-noisy-repo --no-skills  # or --exclude-skill <name>
 ```
 
-### Measured Results
-- **Live `agy` A/B (`bench/results/`):** `-9.0%` EWU-to-Green on multi-turn `t07` (`241.7k` -> `219.9k`, 100% pass); `-11.7%` on `t01`-`t06` with `--auto-route` (100% pass).
+### Measured Results (`bench/results/`)
+- **`agy`:** `-9.0%` EWU-to-Green on `t07` (`241.7k` -> `219.9k`, 100% pass); `-11.7%` on `t01`-`t06` with `--auto-route`. Ablations (`n=1`, `t07`): `--no-skills` `+2.5%`, `--exclude-skill det-map` `+9.9%`.
+- **`claude`:** `-44.6%` on `t01`-`t07` (`16.8k` -> `9.3k`, `12/14` vs `14/14`); re-run on `t01`/`t07` `-25.7%` (`22.5k` -> `16.7k`, `4/4` vs `3/4`).
+- **`mcode`:** `-12.8%` on `t01` (`67.2k` -> `58.6k`, `1/1`, single run).
 - **Ledger counterfactual (`30` sessions, `3,205` turns, `130.74M` EWU):** `drift_guard` + `cache_guard` reduce total EWU by `~61%` (`~57%` list-price USD; `~2.3x-2.5x` 5h-quota stretch).
 
 ## Testing
