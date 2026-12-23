@@ -214,15 +214,34 @@ class TestSlice2CLI(unittest.TestCase):
             p_in = _run_py(BIN / "h-install", [str(proj)])
             self.assertEqual(p_in.returncode, 0)
             plug = proj / ".agents" / "plugins" / "habstack"
-            self.assertTrue(plug.is_symlink())
+            self.assertTrue(plug.is_dir())
+            self.assertFalse(plug.is_symlink())
             self.assertEqual(existing_hooks.read_text(encoding="utf-8"), '{"keep":true}\n')
 
-            # Verify symlinked run_hook.py resolves habstack root properly
-            hp = _run_py(plug / "run_hook.py", ["session_brief"], stdin=json.dumps({"cwd": str(proj)}))
+            # Second run is a no-op (no unnecessary rewrites)
+            p_again = _run_py(BIN / "h-install", [str(proj)])
+            self.assertEqual(p_again.returncode, 0)
+            self.assertIn("up to date", p_again.stdout)
+
+            # hooks.json points to live habstack run_hook.py by absolute path
+            hooks_cfg = json.loads((plug / "hooks.json").read_text(encoding="utf-8"))
+            cmd = hooks_cfg["habstack"]["SessionStart"][0]["command"]
+            self.assertIn(str(REPO_ROOT / "hooks" / "agy" / "plugin" / "run_hook.py"), cmd)
+            hp = subprocess.run(
+                cmd.split(),
+                input=json.dumps({"cwd": str(proj)}),
+                capture_output=True,
+                text=True,
+            )
             self.assertEqual(hp.returncode, 0)
             data = json.loads(hp.stdout)
             self.assertIn("injectSteps", data)
             self.assertIn(f"utils: {BIN}", data["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            # Rules and skills are real files (no external symlinks)
+            self.assertTrue((plug / "rules" / "AGENTS.md").is_file())
+            self.assertFalse((plug / "rules" / "AGENTS.md").is_symlink())
+            self.assertTrue((plug / "skills" / "model-router" / "SKILL.md").is_file())
 
             p_un = _run_py(BIN / "h-install", [str(proj), "--uninstall"])
             self.assertEqual(p_un.returncode, 0)
