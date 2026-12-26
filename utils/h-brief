@@ -58,6 +58,44 @@ def _detect_cmds(root: Path) -> list[str]:
     return out[:6]
 
 
+def _upstream_sync(root: Path) -> str:
+    rc, out = _run(["git", "rev-list", "--left-right", "--count", "HEAD...@{u}"], root)
+    if rc != 0:
+        return ""
+    parts = out.strip().split()
+    if len(parts) != 2:
+        return ""
+    try:
+        ahead, behind = int(parts[0]), int(parts[1])
+    except ValueError:
+        return ""
+    if ahead == 0 and behind == 0:
+        return ""
+    return f" | sync: +{ahead}/-{behind}"
+
+
+def _unmerged_branches(root: Path) -> str:
+    rc, out = _run(["git", "branch", "--no-merged", "HEAD", "--format=%(refname:short)"], root)
+    if rc != 0:
+        return ""
+    items: list[str] = []
+    for br in (ln.strip() for ln in out.splitlines() if ln.strip()):
+        crc, cout = _run(["git", "rev-list", "--count", f"HEAD..{br}"], root)
+        if crc != 0:
+            continue
+        try:
+            count = int(cout.strip())
+        except ValueError:
+            continue
+        if count > 0:
+            items.append(f"{br} (+{count})")
+    if not items:
+        return ""
+    shown = items[:3]
+    extra = f" (+{len(items) - 3})" if len(items) > 3 else ""
+    return "unmerged: " + ", ".join(shown) + extra
+
+
 def build_brief(cwd: Path, include_handoff: bool = True) -> str:
     cwd = cwd.resolve()
     rc, top = _run(["git", "rev-parse", "--show-toplevel"], cwd)
@@ -72,11 +110,15 @@ def build_brief(cwd: Path, include_handoff: bool = True) -> str:
         dirty = [ln.strip() for ln in st.splitlines() if ln.strip()]
         branch = br.strip() or "detached"
         sha_s = sha.strip()
-        lines.append(f"repo: {root.name} | branch: {branch}@{sha_s} | dirty: {len(dirty)}")
+        sync_s = _upstream_sync(root)
+        lines.append(f"repo: {root.name} | branch: {branch}@{sha_s} | dirty: {len(dirty)}{sync_s}")
         if dirty:
             sample = ", ".join(d[:40] for d in dirty[:8])
             extra = f" (+{len(dirty)-8})" if len(dirty) > 8 else ""
             lines.append(f"dirty: {sample}{extra}")
+        unmerged_s = _unmerged_branches(root)
+        if unmerged_s:
+            lines.append(unmerged_s)
         _, lg = _run(["git", "log", "-n", "3", "--oneline"], root)
         commits = [ln.strip()[:90] for ln in lg.splitlines() if ln.strip()]
         if commits:
