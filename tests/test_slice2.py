@@ -116,6 +116,46 @@ class TestSlice2CLI(unittest.TestCase):
             repo_header = p.stdout.split("--- handoff ---", 1)[0].strip().splitlines()
             self.assertLessEqual(len(repo_header), 20)
 
+    def test_h_brief_unmerged_and_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = Path(tmp) / "origin.git"
+            repo = Path(tmp) / "repo"
+            subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+            (repo / "a.txt").write_text("1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            subprocess.run(["git", "remote", "add", "origin", str(origin)], cwd=repo, check=True)
+            subprocess.run(["git", "push", "-q", "-u", "origin", "main"], cwd=repo, check=True)
+
+            # In sync, no unmerged branches -> neither label emitted
+            p0 = _run_py(BIN / "h-brief", ["--cwd", str(repo)])
+            self.assertEqual(p0.returncode, 0)
+            self.assertNotIn("unmerged:", p0.stdout)
+            self.assertNotIn("sync:", p0.stdout)
+
+            # Create unmerged branch with 2 commits, then push 1 commit ahead on main
+            subprocess.run(["git", "checkout", "-q", "-b", "feat/x"], cwd=repo, check=True)
+            (repo / "x.txt").write_text("x1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "x1"], cwd=repo, check=True)
+            (repo / "x.txt").write_text("x2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "x2"], cwd=repo, check=True)
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, check=True)
+            (repo / "m.txt").write_text("m1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "m1"], cwd=repo, check=True)
+
+            p1 = _run_py(BIN / "h-brief", ["--cwd", str(repo)])
+            self.assertEqual(p1.returncode, 0)
+            self.assertIn("sync: +1/-0", p1.stdout)
+            self.assertIn("unmerged: feat/x (+2)", p1.stdout)
+            self.assertLessEqual(len(p1.stdout.strip().splitlines()), 20)
+
     def test_h_outline_multilang_and_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
